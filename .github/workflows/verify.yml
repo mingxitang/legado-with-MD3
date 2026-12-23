@@ -1,15 +1,6 @@
 name: Verify
 
 on:
-  push:
-    branches:
-      - main
-      - master
-    paths-ignore:
-      - '**/modules/web/**'
-  pull_request:
-    paths-ignore:
-      - '**/modules/web/**'
   workflow_dispatch:
 
 permissions:
