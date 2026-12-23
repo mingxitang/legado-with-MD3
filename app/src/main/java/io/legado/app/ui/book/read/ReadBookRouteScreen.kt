@@ -1,11 +1,11 @@
 package io.legado.app.ui.book.read
 
 import android.content.Context
-import android.content.Intent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.View
@@ -32,18 +32,22 @@ import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.rememberGraphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -70,8 +74,6 @@ import io.legado.app.R
 import io.legado.app.constant.AppLog
 import io.legado.app.constant.BookType
 import io.legado.app.constant.ReadMenuBlurMode
-import io.legado.app.core.ui.morph.BookMorphHost
-import io.legado.app.core.ui.morph.LocalBookMorph
 import io.legado.app.feature.reader.ReaderBackgroundSurface
 import io.legado.app.feature.reader.ReaderCanvasSurface
 import io.legado.app.feature.reader.core.gesture.ReaderTapActionGrid
@@ -80,24 +82,27 @@ import io.legado.app.feature.reader.core.transition.ReaderPageTurnSpeed
 import io.legado.app.feature.reader.core.transition.ReaderTransitionMode
 import io.legado.app.feature.reader.platform.ReaderPerfTrace
 import io.legado.app.help.IntentHelp
+import io.legado.app.help.config.ReadStyleResolver.ReadStyleMode
+import io.legado.app.help.config.resolveReadStyleMode
 import io.legado.app.model.ReadBook
 import io.legado.app.model.SourceCallBack
 import io.legado.app.model.translation.TranslationChapterStatus
-import io.legado.app.ui.book.info.BookInfoActivity
 import io.legado.app.ui.book.read.page.entities.PageDirection
+import io.legado.app.ui.book.read.sheet.CastSheetVisuals
+import io.legado.app.ui.book.read.sheet.LocalCastSheetVisuals
 import io.legado.app.ui.book.read.sheet.ReaderBookSheetRoute
 import io.legado.app.ui.book.read.sheet.ReaderBookSourceActions
 import io.legado.app.ui.book.read.sheet.TextSelectMenuConfigSheet
 import io.legado.app.ui.book.searchContent.SearchContentResult
-import io.legado.app.ui.book.toc.TocActivityResult
 import io.legado.app.ui.login.SourceLoginType
+import io.legado.app.ui.main.AndroidPlatformCapabilities
 import io.legado.app.ui.main.MainActivity
+import io.legado.app.ui.main.readerSharedBounds
 import io.legado.app.ui.replace.ReplaceEditRoute
-import io.legado.app.ui.replace.ReplaceRuleActivity
+import io.legado.app.ui.theme.ComposeEngine
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.LocalAppUiConfiguration
 import io.legado.app.ui.widget.components.text.AppText
-import io.legado.app.utils.StartActivityContract
 import io.legado.app.utils.takePersistablePermissionSafely
 import io.legado.app.utils.toastOnUi
 import kotlinx.coroutines.CancellationException
@@ -155,10 +160,26 @@ fun ReadBookRouteScreen(
     isTopRoute: Boolean = true,
     onEffectsReady: () -> Unit = {},
     onOpenSearch: (word: String?, bookUrl: String, autoFocus: Boolean) -> Unit = { _, _, _ -> },
+    onOpenBookInfo: (name: String, author: String, bookUrl: String) -> Unit,
+    onOpenToc: (bookUrl: String, initialPage: Int) -> Unit,
+    /** 「本地目录规则」：菜单入口打开规则预览页；应用结果由宿主的书页结果通道回灌。 */
+    onOpenTocRulePreview: (bookUrl: String, tocRegex: String?) -> Unit = { _, _ -> },
+    onOpenReplaceRule: (bookUrl: String?, editor: ReplaceEditRoute?) -> Unit,
     onOpenVoiceCasting: (bookUrl: String) -> Unit = {},
+    onOpenAiChat: (
+        bookUrl: String?,
+        bookName: String?,
+        bookAuthor: String?,
+        chapterIndex: Int?,
+        chapterTitle: String?,
+    ) -> Unit = { _, _, _, _, _ -> },
+    onOpenReadAloudSubPage: (ReadAloudSubPage) -> Unit = {},
     onOpenTtsEnginesAndVoices: () -> Unit = {},
     onOpenTtsCache: () -> Unit = {},
+    onOpenSourceEdit: (sourceUrl: String) -> Unit,
     onNavigateBack: () -> Boolean = { true },
+    /** 打开气泡管理页：由导航宿主 push，返回时回到阅读界面。 */
+    onOpenBubbleManage: () -> Unit = {},
 ) {
     // 归因定界：与末尾 compose.screen.end 成对。若首帧 `Compose:recompose` 里出现
     // begin 之前的空档，说明那部分耗时在本屏之外（导航宿主 / 共享转场层）。
@@ -186,7 +207,7 @@ fun ReadBookRouteScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val appUiConfiguration = LocalAppUiConfiguration.current
     val isDarkTheme = appUiConfiguration.isDarkTheme
-    val isEInkMode = appUiConfiguration.theme.appTheme == "4"
+    val isEInkMode = appUiConfiguration.isEInkTheme
     val eyeProtectionActive = rememberEyeProtectionActive(
         enabled = state.eyeProtection.enabled,
         autoNight = state.eyeProtection.autoNight,
@@ -197,25 +218,24 @@ fun ReadBookRouteScreen(
     )
     val effectsReady = remember(viewModel) { CompletableDeferred<Unit>() }
     val menuBackdrop = rememberLayerBackdrop()
+    val selectionBackdrop = if (!isEInkMode && LegadoTheme.composeEngine == ComposeEngine.Miuix &&
+        appUiConfiguration.theme.useHyperOs4Components &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    ) {
+        val layer = rememberGraphicsLayer()
+        remember(layer) { ReaderSelectionBackdrop(layer) }
+    } else null
+    val selectionMenuState = controller.textMenuState.collectAsStateWithLifecycle()
     val menuHazeState = remember { HazeState() }
-    val useMenuHazeSource = state.menuConfig.readMenuTopBarBlurMode == ReadMenuBlurMode.Haze ||
+    val useMenuHazeSource = !isEInkMode && (state.menuConfig.readMenuTopBarBlurMode == ReadMenuBlurMode.Haze ||
             state.menuConfig.readMenuBottomBarBlurMode == ReadMenuBlurMode.Haze ||
             (
                     !state.menuConfig.readMenuFloatingBottomBar &&
                             state.menuConfig.readMenuBottomBarBlurMode == ReadMenuBlurMode.LiquidGlass
-                    )
+                    ))
     val canHandleBack = isTopRoute
-    val canMorphBack = canHandleBack &&
-            state.inBookshelf &&
-            ReadBook.inBookshelf &&
-            state.activeSheet == null &&
-            !state.isShowingSearchResult &&
-            !state.isAutoPage &&
-            !state.menuState.canNavigateBack &&
-            state.activeDialog == null
 
     var isDismissed by remember { mutableStateOf(false) }
-    var collapseTrigger by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     val performExit: () -> Boolean = {
         if (isDismissed) {
@@ -233,7 +253,7 @@ fun ReadBookRouteScreen(
         }
     }
 
-    BackHandler(enabled = canHandleBack && !canMorphBack) {
+    BackHandler(enabled = canHandleBack) {
         when {
             state.activeSheet != null -> viewModel.onIntent(ReadBookIntent.DismissSheet)
             state.isShowingSearchResult -> viewModel.onIntent(ReadBookIntent.ExitSearch)
@@ -253,34 +273,13 @@ fun ReadBookRouteScreen(
 
     LaunchedEffect(viewModel, controller, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-            viewModel.readAloudProgress.collect { chapterStart ->
-                chapterStart?.let(controller::updateReadAloudProgress)
+            viewModel.readAloudProgress.collect { position ->
+                position?.let(controller::updateReadAloudProgress)
             }
         }
     }
 
     // ── ActivityResult Launchers ──────────────────────────────────────
-
-    val sourceEditLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == android.app.Activity.RESULT_OK) {
-            viewModel.onIntent(ReadBookIntent.SourceEditResult)
-        }
-    }
-    val tocLauncher = rememberLauncherForActivityResult(TocActivityResult()) { result ->
-        result?.let { (index, chapterPos, _) ->
-            viewModel.onIntent(ReadBookIntent.OpenChapterResult(index, chapterPos))
-        }
-    }
-
-    val replaceLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == android.app.Activity.RESULT_OK) {
-            viewModel.onIntent(ReadBookIntent.ReplaceRuleResult)
-        }
-    }
 
     val fontFolderPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocumentTree()
@@ -315,17 +314,7 @@ fun ReadBookRouteScreen(
         }
     }
 
-    val readStyleImportPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument()
-    ) { uri ->
-        uri?.let { viewModel.onIntent(ReadBookIntent.ReadStyleConfigImportSelected(it)) }
-    }
-
-    val readStyleExportPicker = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/zip")
-    ) { uri ->
-        uri?.let { viewModel.onIntent(ReadBookIntent.ReadStyleConfigExportSelected(it)) }
-    }
+    val launchReadStyleFilePicker = rememberReadStyleFilePickers(viewModel::onIntent)
 
     var pendingMenuCustomIconId by remember { mutableStateOf<String?>(null) }
     val menuCustomIconPicker = rememberLauncherForActivityResult(
@@ -355,16 +344,6 @@ fun ReadBookRouteScreen(
         uri?.let { viewModel.onIntent(ReadBookIntent.BookmarkBadgeImageSelected(it)) }
     }
 
-    val txtTocRuleLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode == android.app.Activity.RESULT_OK) {
-            result.data?.getStringExtra("tocRegex")?.let { rule ->
-                viewModel.onIntent(ReadBookIntent.TocRegexResult(rule))
-            }
-        }
-    }
-
     val importHighlightRulePicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -377,11 +356,8 @@ fun ReadBookRouteScreen(
         uri?.let { viewModel.onIntent(ReadBookIntent.ExportHighlightRulesToFile(it)) }
     }
 
-    val bookInfoLauncher = rememberLauncherForActivityResult(
-        StartActivityContract(BookInfoActivity::class.java)
-    ) { result ->
-        viewModel.onIntent(ReadBookIntent.BookInfoResult(result.resultCode == android.app.Activity.RESULT_OK))
-    }
+    val currentOpenBookInfo by rememberUpdatedState(onOpenBookInfo)
+    val currentOpenSourceEdit by rememberUpdatedState(onOpenSourceEdit)
 
     AutoSuggestDayNightObserver(
         viewModel = viewModel,
@@ -404,22 +380,13 @@ fun ReadBookRouteScreen(
                         when (effect) {
                             // Launcher-dependent effects — handled directly by route
                             is ReadBookEffect.OpenSourceEdit -> {
-                                sourceEditLauncher.launch(
-                                    MainActivity.createBookSourceEditIntent(
-                                        context,
-                                        effect.sourceUrl
-                                    )
-                                )
+                                currentOpenSourceEdit(effect.sourceUrl)
                             }
                             is ReadBookEffect.OpenChapterList -> {
-                                tocLauncher.launch(effect.bookUrl)
+                                onOpenToc(effect.bookUrl, 0)
                             }
                             is ReadBookEffect.OpenBookInfo -> {
-                                bookInfoLauncher.launch {
-                                    putExtra("name", effect.name)
-                                    putExtra("author", effect.author)
-                                    putExtra("bookUrl", effect.bookUrl)
-                                }
+                                currentOpenBookInfo(effect.name, effect.author, effect.bookUrl)
                             }
                             is ReadBookEffect.ShowLogin -> {
                                 context.startActivity(
@@ -455,15 +422,22 @@ fun ReadBookRouteScreen(
                             is ReadBookEffect.OpenBookVoiceCasting -> {
                                 onOpenVoiceCasting(effect.bookUrl)
                             }
+                            is ReadBookEffect.OpenAiChat -> {
+                                onOpenAiChat(
+                                    effect.bookUrl,
+                                    effect.bookName,
+                                    effect.bookAuthor,
+                                    effect.chapterIndex,
+                                    effect.chapterTitle,
+                                )
+                            }
+                            is ReadBookEffect.OpenReadAloudSubPage -> {
+                                onOpenReadAloudSubPage(effect.page)
+                            }
                             ReadBookEffect.OpenTtsEnginesAndVoices -> onOpenTtsEnginesAndVoices()
                             ReadBookEffect.OpenTtsCache -> onOpenTtsCache()
                             is ReadBookEffect.MenuSettingReplace -> {
-                                replaceLauncher.launch(
-                                    ReplaceRuleActivity.startIntent(
-                                        context = context,
-                                        bookUrl = ReadBook.book?.bookUrl
-                                    )
-                                )
+                                onOpenReplaceRule(ReadBook.book?.bookUrl, null)
                             }
                             is ReadBookEffect.TextActionReplace -> {
                                 val scopes = arrayListOf<String>()
@@ -475,20 +449,14 @@ fun ReadBookRouteScreen(
                                     scope = scopes.joinToString(";"),
                                     isScopeTitle = false, isScopeContent = true,
                                 )
-                                replaceLauncher.launch(ReplaceRuleActivity.startIntent(context, editRoute))
+                                onOpenReplaceRule(ReadBook.book?.bookUrl, editRoute)
                             }
                             is ReadBookEffect.OpenReplaceEditor -> {
                                 val editRoute = ReplaceEditRoute(id = effect.id, pattern = effect.pattern)
-                                replaceLauncher.launch(ReplaceRuleActivity.startIntent(context, editRoute))
+                                onOpenReplaceRule(ReadBook.book?.bookUrl, editRoute)
                             }
                             is ReadBookEffect.MenuTocRegex -> {
-                                val intent = Intent(
-                                    context,
-                                    io.legado.app.ui.book.toc.rule.preview.TxtTocRulePreviewActivity::class.java
-                                )
-                                intent.putExtra("bookUrl", effect.bookUrl)
-                                intent.putExtra("tocRegex", effect.tocRegex)
-                                txtTocRuleLauncher.launch(intent)
+                                onOpenTocRulePreview(effect.bookUrl, effect.tocRegex)
                             }
                             is ReadBookEffect.OpenFontFolderPicker -> {
                                 fontFolderPicker.launch(null)
@@ -503,14 +471,11 @@ fun ReadBookRouteScreen(
                                 pendingReadStyleImageIsNight = effect.isNight
                                 readStyleImagePickerForMode.launch("image/*")
                             }
-                            is ReadBookEffect.OpenReadStyleImport -> {
-                                readStyleImportPicker.launch(
-                                    arrayOf("application/zip", "application/octet-stream", "*/*")
-                                )
-                            }
-                            is ReadBookEffect.OpenReadStyleExport -> {
-                                readStyleExportPicker.launch(effect.fileName)
-                            }
+                            is ReadBookEffect.OpenReadStyleImport,
+                            is ReadBookEffect.OpenReadStyleImportAsNew,
+                            is ReadBookEffect.OpenReadStyleExport,
+                            is ReadBookEffect.OpenReadStyleConfigsExport ->
+                                launchReadStyleFilePicker(effect)
                             is ReadBookEffect.OpenMenuCustomIconPicker -> {
                                 pendingMenuCustomIconId = effect.id
                                 menuCustomIconPicker.launch("image/*")
@@ -539,10 +504,7 @@ fun ReadBookRouteScreen(
                             }
 
                             is ReadBookEffect.Finish -> {
-                                if (!isDismissed) {
-                                    val collapse = collapseTrigger
-                                    if (collapse != null) collapse() else performExit()
-                                }
+                                if (!isDismissed) performExit()
                             }
 
                             // All other effects — delegate to bridge (View/Window/Activity operations)
@@ -599,7 +561,6 @@ fun ReadBookRouteScreen(
 
     // ── View layer + Compose UI ───────────────────────────────────────
 
-    var showSelectMenuConfigSheet by rememberSaveable { mutableStateOf(false) }
     var featureOverlaysInitialized by remember { mutableStateOf(false) }
     val featureOverlayRequested = state.activeSheet != null ||
         state.activeDialog != null ||
@@ -625,7 +586,7 @@ fun ReadBookRouteScreen(
         withFrameNanos { }
         loadingFrameTracker.report(ReaderStartupFramePhase.LOADING)
     }
-    LaunchedEffect(isDarkTheme) {
+    LaunchedEffect(isDarkTheme, isEInkMode) {
         controller.onAppThemeChanged(isDarkTheme)
     }
     // 消息进出时重发窗口：消息页由画布按普通页渲染，画布要在 msg 变化当帧拿到它。
@@ -645,19 +606,28 @@ fun ReadBookRouteScreen(
         }
     }
 
-    val fallbackReaderSurfaceColor = if (isDarkTheme) Color.Black else Color.White
-    val readerSurfaceColor = Color(
-        readerBackground.meanColorArgb.takeIf { it != 0 } ?: when {
-            // Before the route has a book, styleConfig only contains construction defaults.
-            // Keep the first opaque reader frame neutral instead of exposing an app-theme tint.
-            state.book == null -> fallbackReaderSurfaceColor.toArgb()
-            else -> runCatching {
-                android.graphics.Color.parseColor(
-                    if (isDarkTheme) state.styleConfig.bgStrNight else state.styleConfig.bgStr
-                )
-            }.getOrDefault(fallbackReaderSurfaceColor.toArgb())
-        }
-    )
+    val readStyleMode = resolveReadStyleMode(isEInkMode = isEInkMode, isNightTheme = isDarkTheme)
+    val backgroundType = when (readStyleMode) {
+        ReadStyleMode.Day -> state.styleConfig.bgType
+        ReadStyleMode.Night -> state.styleConfig.bgTypeNight
+        ReadStyleMode.EInk -> state.styleConfig.bgTypeEInk
+    }
+    val backgroundValue = when (readStyleMode) {
+        ReadStyleMode.Day -> state.styleConfig.bgStr
+        ReadStyleMode.Night -> state.styleConfig.bgStrNight
+        ReadStyleMode.EInk -> state.styleConfig.bgStrEInk
+    }
+    val usesImageBackground = backgroundType != 0
+    // Only image backgrounds need a neutral placeholder independent of asynchronous color extraction.
+    val readerPlaceholderColor = if (usesImageBackground) {
+        LegadoTheme.colorScheme.surface
+    } else {
+        runCatching { Color(android.graphics.Color.parseColor(backgroundValue)) }
+            .getOrDefault(if (readStyleMode == ReadStyleMode.Night) Color.Black else Color.White)
+    }
+    val readerSurfaceColor = if (usesImageBackground) {
+        readerBackground.meanColorArgb.takeIf { it != 0 }?.let(::Color) ?: readerPlaceholderColor
+    } else readerPlaceholderColor
     val readerEntranceSettled = animatedVisibilityScope?.transition?.let { transition ->
         !transition.isRunning &&
             transition.currentState == EnterExitState.Visible &&
@@ -671,12 +641,10 @@ fun ReadBookRouteScreen(
     // swaps a simulated-page turn to its cached/placeholder successor. Keeping the last complete
     // window for that gap prevents the root reader background from becoming a visible fallback.
     var lastReadablePageWindow by remember {
-        mutableStateOf<io.legado.app.feature.reader.core.model.ReaderPageWindow?>(
-            null
-        )
+        mutableStateOf(readerPageWindow.takeIf { it.current != null })
     }
-    LaunchedEffect(readerPageWindow.current?.id, readerPageWindow.current?.layoutRevision) {
-        if (readerPageWindow.current != null) lastReadablePageWindow = readerPageWindow
+    if (readerPageWindow.current != null && lastReadablePageWindow !== readerPageWindow) {
+        lastReadablePageWindow = readerPageWindow
     }
     val displayedReaderPageWindow =
         readerPageWindow.takeIf { it.current != null } ?: lastReadablePageWindow
@@ -692,30 +660,28 @@ fun ReadBookRouteScreen(
             ReaderPerfTrace.marker("surface.page-ready")
         }
     }
-    BookMorphHost(
-        anchorKey = sharedCoverKey,
-        backgroundColor = readerSurfaceColor,
-        backEnabled = canMorphBack,
-        predictiveBackEnabled = true,
-        onDismiss = performExit,
-        onBackRequested = requestClose,
-    ) { onCollapse ->
-        val morph = LocalBookMorph.current
-        LaunchedEffect(state.activeDialog, morph) {
-            // Membership can change while a gesture is in progress. If the close request
-            // needs confirmation, restore the reader behind that dialog instead of exiting.
-            if (state.activeDialog != null) morph?.animateTo(1f)
-        }
-        LaunchedEffect(onCollapse) {
-            collapseTrigger = onCollapse
-            controller.onClose = requestClose
-        }
-        Box(
-            Modifier
-                .fillMaxSize()
-                .semantics { testTagsAsResourceId = true }
-                .background(readerSurfaceColor)
-        ) {
+    val platformCapabilities =
+        remember(controller) { AndroidPlatformCapabilities(controller.activity) }
+    val displayConfiguration = LocalConfiguration.current
+    val displayCornerRadiusPx =
+        remember(displayConfiguration) { platformCapabilities.displayCornerRadiusPx }
+    // 控制器自己发起的关闭（菜单里的「退出阅读」等）复用同一条退栈路径。
+    SideEffect { controller.onClose = requestClose }
+    // 阅读页是普通 nav3 目的地：转场是 `readerEntryMetadata` 的 600ms 交叉淡入淡出，
+    // 封面飞行交给共享元素 —— 正文被当成「只裁剪、不缩放」的一块面，从封面那一格长到满屏。
+    Box(
+        Modifier
+            .fillMaxSize()
+            .semantics { testTagsAsResourceId = true }
+            .readerSharedBounds(
+                sharedTransitionScope = sharedTransitionScope,
+                animatedVisibilityScope = animatedVisibilityScope,
+                sharedCoverKey = sharedCoverKey,
+                displayCornerRadiusPx = displayCornerRadiusPx,
+                density = density,
+            )
+            .background(readerPlaceholderColor)
+    ) {
         Box(
             Modifier
                 .fillMaxSize()
@@ -754,6 +720,7 @@ fun ReadBookRouteScreen(
                 ReaderPerfTrace.marker("compose.canvas.begin")
                 ReaderCanvasSurface(
                     hostPages = displayedReaderPageWindow ?: readerPageWindow,
+                    redrawRevision = readerRenderState.redrawRevision,
                     transitionMode = readerTransitionMode,
                     pageTurnSpeed = ReaderPageTurnSpeed.fromValue(state.styleConfig.pageAnimSpeed),
                 backgroundColor = readerSurfaceColor,
@@ -778,7 +745,12 @@ fun ReadBookRouteScreen(
                             Modifier
                         }
                     )
-                    .layerBackdrop(menuBackdrop),
+                    .layerBackdrop(menuBackdrop)
+                    .then(
+                        if (selectionBackdrop != null) {
+                            with(selectionBackdrop) { Modifier.recordReaderWhileSelecting(selectionMenuState) }
+                        } else Modifier,
+                    ),
                 onPreviousPage = { controller.completeComposePageTurn(PageDirection.PREV) },
                 onNextPage = { controller.completeComposePageTurn(PageDirection.NEXT) },
                     onPageBoundaryReached = controller::showComposePageBoundary,
@@ -799,6 +771,7 @@ fun ReadBookRouteScreen(
                 onAutoPageStop = controller::stopAutoPage,
                 onShowSelectionMenu = controller::showComposeTextActionMenu,
                 onDismissSelectionMenu = controller::dismissTextActionMenu,
+                onTurnToSelectionPage = { controller.completeComposePageTurn(PageDirection.NEXT, it) },
                 onElementClick = controller::onComposeReaderElementClick,
                 onElementLongPress = controller::onComposeReaderElementLongPress,
                 selectionEnabled = readPreferences.selectText,
@@ -820,6 +793,7 @@ fun ReadBookRouteScreen(
                 noAnimationScrollPage = readPreferences.noAnimScrollPage,
                 externalPageTurns = controller.composePageTurns,
                 externalSelectionCancels = controller.composeSelectionCancels,
+                externalSelectionExtensions = controller.composeSelectionExtensions,
                     externalSelections = controller.composeSelections,
                     onVisibleBodyTextPositionProvider = controller::setComposeVisibleBodyTextPositionProvider,
                 )
@@ -887,9 +861,14 @@ fun ReadBookRouteScreen(
                 onBrightnessPreview = host::previewBrightness,
                 backdrop = menuBackdrop,
                 hazeState = if (useMenuHazeSource) menuHazeState else null,
+                seekState = viewModel.seekState,
             )
             ReadBookSearchBar(state = state, onIntent = viewModel::onIntent)
-            ReadBookFloatingActionBar(state = state, onIntent = viewModel::onIntent)
+            ReadBookFloatingActionBar(
+                state = state,
+                onIntent = viewModel::onIntent,
+                seekState = viewModel.seekState,
+            )
             AnimatedVisibility(
                 visible = state.translationStatus == TranslationChapterStatus.Thinking,
                 enter = fadeIn(tween(180)) + scaleIn(tween(220), initialScale = 0.88f),
@@ -898,104 +877,163 @@ fun ReadBookRouteScreen(
                 TranslationThinkingCapsule()
             }
             if (featureOverlaysInitialized) {
-                ReadBookOverlayRoute(
+                // 正文内新做的悬浮窗（分配角色 / 分配表 / AI 分配 / 背景音乐 / 听书下载）用底栏
+                // 同一份模糊与玻璃数据源；消费方是 CastSheetCard 里的 LocalCastSheetVisuals。
+                CompositionLocalProvider(
+                    LocalCastSheetVisuals provides CastSheetVisuals(
+                        backdrop = menuBackdrop,
+                        hazeState = menuHazeState.takeIf { useMenuHazeSource },
+                    ),
+                ) {
+                    ReadBookOverlayRoute(
+                        viewModel = viewModel,
+                        state = state,
+                        preferences = readPreferences,
+                        sheetsVisible = isTopRoute,
+                        onOpenBubbleManage = onOpenBubbleManage,
+                        additionalSheetContent = { sheet, visible, dismissSheet ->
+                            when (sheet) {
+                                is ReadBookSheet.BookNavigation -> {
+                                    // book 尚未投影时不组合目录面板：否则会用空 bookUrl 创建
+                                    // TocViewModel 并发 LoadBook("")，book 到达后 key 变化再
+                                    // 重建 VM。宿主内存 Book 同时直接下传，目录不再只靠
+                                    // books 表查询拿书籍信息（与顶栏更多菜单同源）。
+                                    val bookUrl = state.book?.bookUrl.orEmpty()
+                                    if (bookUrl.isNotEmpty()) ReaderBookSheetRoute(
+                                        show = visible,
+                                        bookUrl = bookUrl,
+                                        book = state.book,
+                                        initialTab = sheet.initialTab,
+                                        onEditLocalTocRule = { regex ->
+                                            state.book?.bookUrl?.let {
+                                                onOpenTocRulePreview(
+                                                    it,
+                                                    regex
+                                                )
+                                            }
+                                        },
+                                        onDismissRequest = dismissSheet,
+                                        onChapterClick = { index, chapterPos ->
+                                            dismissSheet()
+                                            viewModel.onIntent(
+                                                ReadBookIntent.OpenChapterResult(
+                                                    index,
+                                                    chapterPos
+                                                )
+                                            )
+                                        },
+                                        onBookmarkNavigate = { bookmark ->
+                                            viewModel.onIntent(
+                                                ReadBookIntent.NavigateToBookmark(
+                                                    bookmark
+                                                )
+                                            )
+                                        },
+                                        onMarkingNavigate = { item ->
+                                            viewModel.onIntent(
+                                                ReadBookIntent.NavigateToMarking(
+                                                    marking = item.raw,
+                                                )
+                                            )
+                                        },
+                                        onMarkingEdit = { markingId ->
+                                            viewModel.onIntent(ReadBookIntent.EditMarking(markingId))
+                                        },
+                                        onOpenFullBookInfo = {
+                                            state.book?.let { book ->
+                                                dismissSheet()
+                                                onOpenBookInfo(book.name, book.author, book.bookUrl)
+                                            }
+                                        },
+                                        onOpenFullToc = { page ->
+                                            dismissSheet()
+                                            state.book?.bookUrl?.let { onOpenToc(it, page) }
+                                        },
+                                        bookSource = state.bookSource,
+                                        onOpenChapterUrl = { viewModel.onIntent(ReadBookIntent.OpenChapterUrl) },
+                                        onToggleReadUrlInBrowser = {
+                                            viewModel.onIntent(ReadBookIntent.ToggleReadUrlInBrowser)
+                                        },
+                                        sourceActions = ReaderBookSourceActions(
+                                            onLogin = { viewModel.onIntent(ReadBookIntent.ShowLogin) },
+                                            onPay = { viewModel.onIntent(ReadBookIntent.PayAction) },
+                                            onEdit = { viewModel.onIntent(ReadBookIntent.OpenSourceEdit) },
+                                            onDisable = { viewModel.onIntent(ReadBookIntent.DisableSource) },
+                                        ),
+                                        chapterPayable = state.chapterPayable,
+                                    )
+                                }
+
+                                ReadBookSheet.TextSelectMenuConfig -> {
+                                    var configItems by remember {
+                                        mutableStateOf<List<ActionMenuItem>>(
+                                            emptyList()
+                                        )
+                                    }
+                                    LaunchedEffect(visible) {
+                                        if (visible) {
+                                            configItems = controller.getActionMenuItems()
+                                        } else {
+                                            configItems = emptyList()
+                                        }
+                                    }
+                                    TextSelectMenuConfigSheet(
+                                        show = visible,
+                                        items = configItems,
+                                        expandTextMenu = readPreferences.expandTextMenu,
+                                        showSelectMenuIcon = readPreferences.showSelectMenuIcon,
+                                        onExpandTextMenuChange = {
+                                            viewModel.onIntent(
+                                                ReadBookIntent.UpdateConfig(
+                                                    ConfigUpdate.ExpandTextMenu(it)
+                                                )
+                                            )
+                                        },
+                                        onShowSelectMenuIconChange = {
+                                            viewModel.onIntent(
+                                                ReadBookIntent.UpdateConfig(
+                                                    ConfigUpdate.ShowSelectMenuIcon(it)
+                                                )
+                                            )
+                                            controller.refreshActionMenuItems()
+                                        },
+                                        onDismissRequest = dismissSheet,
+                                        onSaved = { items -> controller.saveMenuConfig(items) }
+                                    )
+                                }
+
+                                else -> Unit
+                            }
+                        },
+                        onOpenTextSelectMenuConfig = {
+                            viewModel.onIntent(ReadBookIntent.ShowSheet(ReadBookSheet.TextSelectMenuConfig))
+                        },
+                        onPickBookmarkBadgeImage = { bookmarkBadgeImagePicker.launch("image/*") },
+                        onResetBookmarkBadge = {
+                            viewModel.onIntent(ReadBookIntent.ClearBookmarkBadgeImage)
+                        },
+                    )
+                }
+            }
+            ReaderPerfTrace.marker("compose.selection.begin")
+            CompositionLocalProvider(
+                LocalReaderSelectionBackdrop provides selectionBackdrop.takeIf { hasReadablePage },
+            ) {
+                ReaderTextSelectionOverlay(
+                    controller = controller,
                     viewModel = viewModel,
-                    state = state,
-                    preferences = readPreferences,
-                    onOpenTextSelectMenuConfig = {
-                        viewModel.onIntent(ReadBookIntent.DismissSheet)
-                        showSelectMenuConfigSheet = true
-                    },
-                    onPickBookmarkBadgeImage = { bookmarkBadgeImagePicker.launch("image/*") },
-                    onResetBookmarkBadge = {
-                        viewModel.onIntent(ReadBookIntent.ClearBookmarkBadgeImage)
+                    textMenuState = selectionMenuState,
+                    expandTextMenu = readPreferences.expandTextMenu,
+                    showSelectMenuIcon = readPreferences.showSelectMenuIcon,
+                    lastMarkingStyle = readPreferences.lastMarkingStyle,
+                    onOpenManage = {
+                        viewModel.onIntent(ReadBookIntent.ShowSheet(ReadBookSheet.TextSelectMenuConfig))
                     },
                 )
             }
-            val bookNavigationSheet = state.activeSheet as? ReadBookSheet.BookNavigation
-            ReaderPerfTrace.marker("compose.sheet.begin")
-            ReaderBookSheetRoute(
-                show = bookNavigationSheet != null,
-                bookUrl = state.book?.bookUrl.orEmpty(),
-                initialTab = bookNavigationSheet?.initialTab
-                    ?: io.legado.app.ui.book.read.sheet.ReaderBookSheetTab.Information,
-                onDismissRequest = { viewModel.onIntent(ReadBookIntent.DismissSheet) },
-                onChapterClick = { index, chapterPos ->
-                    viewModel.onIntent(ReadBookIntent.DismissSheet)
-                    viewModel.onIntent(ReadBookIntent.OpenChapterResult(index, chapterPos))
-                },
-                onBookmarkNavigate = { bookmark ->
-                    viewModel.onIntent(ReadBookIntent.NavigateToBookmark(bookmark))
-                },
-                onMarkingNavigate = { item ->
-                    viewModel.onIntent(
-                        ReadBookIntent.NavigateToMarking(
-                            marking = item.raw,
-                        )
-                    )
-                },
-                onMarkingEdit = { markingId ->
-                    viewModel.onIntent(ReadBookIntent.EditMarking(markingId))
-                },
-                onOpenFullBookInfo = {
-                    state.book?.let { book ->
-                        viewModel.onIntent(ReadBookIntent.DismissSheet)
-                        bookInfoLauncher.launch {
-                            putExtra("name", book.name)
-                            putExtra("author", book.author)
-                            putExtra("bookUrl", book.bookUrl)
-                        }
-                    }
-                },
-                bookSource = state.bookSource,
-                onOpenChapterUrl = { viewModel.onIntent(ReadBookIntent.OpenChapterUrl) },
-                onToggleReadUrlInBrowser = {
-                    viewModel.onIntent(ReadBookIntent.ToggleReadUrlInBrowser)
-                },
-                sourceActions = ReaderBookSourceActions(
-                    onLogin = { viewModel.onIntent(ReadBookIntent.ShowLogin) },
-                    onPay = { viewModel.onIntent(ReadBookIntent.PayAction) },
-                    onEdit = { viewModel.onIntent(ReadBookIntent.OpenSourceEdit) },
-                    onDisable = { viewModel.onIntent(ReadBookIntent.DisableSource) },
-                ),
-            )
-            ReaderPerfTrace.marker("compose.sheet.end")
-            ReaderPerfTrace.marker("compose.selection.begin")
-            ReaderTextSelectionOverlay(
-                controller = controller,
-                viewModel = viewModel,
-                expandTextMenu = readPreferences.expandTextMenu,
-                showSelectMenuIcon = readPreferences.showSelectMenuIcon,
-                lastMarkingStyle = readPreferences.lastMarkingStyle,
-                onOpenManage = { showSelectMenuConfigSheet = true },
-            )
-            var configItems by remember { mutableStateOf<List<ActionMenuItem>>(emptyList()) }
-            LaunchedEffect(showSelectMenuConfigSheet) {
-                if (showSelectMenuConfigSheet) {
-                    configItems = controller.getActionMenuItems()
-                } else {
-                    configItems = emptyList()
-                }
-            }
             ReaderPerfTrace.marker("compose.selection.end")
-            TextSelectMenuConfigSheet(
-                show = showSelectMenuConfigSheet,
-                items = configItems,
-                expandTextMenu = readPreferences.expandTextMenu,
-                showSelectMenuIcon = readPreferences.showSelectMenuIcon,
-                onExpandTextMenuChange = {
-                    viewModel.onIntent(ReadBookIntent.UpdateConfig(ConfigUpdate.ExpandTextMenu(it)))
-                },
-                onShowSelectMenuIconChange = {
-                    viewModel.onIntent(ReadBookIntent.UpdateConfig(ConfigUpdate.ShowSelectMenuIcon(it)))
-                    controller.refreshActionMenuItems()
-                },
-                onDismissRequest = { showSelectMenuConfigSheet = false },
-                onSaved = { items -> controller.saveMenuConfig(items) }
-            )
         }
         ReaderPerfTrace.marker("compose.chrome.end")
-    }
     }
     ReaderPerfTrace.marker("compose.screen.end")
 }
@@ -1028,15 +1066,17 @@ private fun sampleReaderSystemBarInsets(
 ): ReaderContentAvoidancePolicy.SystemBarInsets {
     val rootInsets = ViewCompat.getRootWindowInsets(view)
     val cutout = rootInsets?.getInsets(WindowInsetsCompat.Type.displayCutout())
+    val navigationBar = rootInsets?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
     return ReaderContentAvoidancePolicy.SystemBarInsets(
         statusBarTopPx = rootInsets
             ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars())?.top ?: 0,
-        navigationBarBottomPx = rootInsets
-            ?.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0,
+        navigationBarBottomPx = navigationBar?.bottom ?: 0,
         cutoutLeftPx = cutout?.left ?: 0,
         cutoutTopPx = cutout?.top ?: 0,
         cutoutRightPx = cutout?.right ?: 0,
         cutoutBottomPx = cutout?.bottom ?: 0,
+        navigationBarLeftPx = navigationBar?.left ?: 0,
+        navigationBarRightPx = navigationBar?.right ?: 0,
     )
 }
 
@@ -1044,14 +1084,14 @@ private fun sampleReaderSystemBarInsets(
 private fun ReaderTextSelectionOverlay(
     controller: ReadBookController,
     viewModel: ReadBookViewModel,
+    textMenuState: State<TextMenuState?>,
     expandTextMenu: Boolean,
     showSelectMenuIcon: Boolean,
     lastMarkingStyle: String,
     onOpenManage: () -> Unit,
 ) {
-    val textMenuState by controller.textMenuState.collectAsStateWithLifecycle()
     val markingState by viewModel.markingState.collectAsStateWithLifecycle()
-    val currentMenuState = textMenuState
+    val currentMenuState = textMenuState.value
     if (markingState.inlineMode && currentMenuState != null) {
         MarkingSelectionMenu(
             menuState = currentMenuState,
@@ -1068,7 +1108,7 @@ private fun ReaderTextSelectionOverlay(
         )
     } else {
         TextActionSelectionMenu(
-            menuState = textMenuState,
+            menuState = currentMenuState,
             expandTextMenu = expandTextMenu,
             showSelectMenuIcon = showSelectMenuIcon,
             onDismiss = controller::dismissTextActionMenu,
@@ -1132,6 +1172,48 @@ private fun AutoSuggestDayNightObserver(
                     delay(15.minutes)
                 }
             }
+        }
+    }
+}
+
+/** 文件操作分别注册结果通道，避免取消或重建后把新增当成替换。 */
+@Composable
+internal fun rememberReadStyleFilePickers(
+    onIntent: (ReadBookIntent) -> Unit,
+): (ReadBookEffect) -> Unit {
+    val importCurrent = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { onIntent(ReadBookIntent.ReadStyleConfigImportSelected(it)) }
+    }
+    val importAsNew = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri?.let { onIntent(ReadBookIntent.ReadStyleConfigImportAsNewSelected(it)) }
+    }
+    val exportCurrent = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        uri?.let { onIntent(ReadBookIntent.ReadStyleConfigExportSelected(it)) }
+    }
+    var pendingExportIndices by rememberSaveable { mutableStateOf<IntArray?>(null) }
+    val exportSelected = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        val indices = pendingExportIndices
+        pendingExportIndices = null
+        if (uri != null && indices != null) {
+            onIntent(ReadBookIntent.ReadStyleConfigsExportSelected(uri, indices.toList()))
+        }
+    }
+    return { effect ->
+        when (effect) {
+            ReadBookEffect.OpenReadStyleImport ->
+                importCurrent.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            ReadBookEffect.OpenReadStyleImportAsNew ->
+                importAsNew.launch(arrayOf("application/zip", "application/octet-stream", "*/*"))
+            is ReadBookEffect.OpenReadStyleExport -> exportCurrent.launch(effect.fileName)
+            is ReadBookEffect.OpenReadStyleConfigsExport -> {
+                pendingExportIndices = effect.indices.toIntArray()
+                exportSelected.launch(effect.fileName)
+            }
+            else -> error("Unsupported read style file picker: $effect")
         }
     }
 }

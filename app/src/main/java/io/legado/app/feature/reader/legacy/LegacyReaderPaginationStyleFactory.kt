@@ -1,34 +1,34 @@
 package io.legado.app.feature.reader.legacy
 
 import android.os.Build
-import io.legado.app.feature.reader.core.model.ReaderTextStyle
-import io.legado.app.feature.reader.core.model.ReaderTextShadow
-import io.legado.app.feature.reader.core.model.ReaderEmphasisUnderline
-import io.legado.app.feature.reader.platform.ReaderAndroidPaintFactory
-import io.legado.app.feature.reader.platform.ReaderAndroidPaginationStyle
-import io.legado.app.feature.reader.core.source.ReaderTitleSegmentation
+import io.legado.app.domain.gateway.AppUiConfigurationGateway
+import io.legado.app.domain.gateway.ReadSettingsGateway
 import io.legado.app.feature.reader.core.layout.ReaderColumnMode
 import io.legado.app.feature.reader.core.layout.ReaderPageUnderline
-import io.legado.app.domain.gateway.ReadSettingsGateway
-import io.legado.app.domain.gateway.ThemeSettingsGateway
+import io.legado.app.feature.reader.core.model.ReaderEmphasisUnderline
+import io.legado.app.feature.reader.core.model.ReaderTextShadow
+import io.legado.app.feature.reader.core.model.ReaderTextStyle
+import io.legado.app.feature.reader.core.source.ReaderTitleSegmentation
+import io.legado.app.feature.reader.platform.ReaderAndroidPaginationStyle
+import io.legado.app.feature.reader.platform.ReaderAndroidPaintFactory
 import io.legado.app.help.book.isImage
-import io.legado.app.model.ReadBook
-import io.legado.app.utils.isPad
-import org.koin.core.component.KoinComponent
-import org.koin.core.component.inject
 import io.legado.app.help.config.ReadBookConfig
+import io.legado.app.model.ReadBook
 import io.legado.app.utils.dpToPx
+import io.legado.app.utils.isPad
 import io.legado.app.utils.spToPx
 import io.legado.app.utils.textHeight
+import org.koin.core.component.KoinComponent
+import org.koin.core.component.inject
 import splitties.init.appCtx
 
 /** Builds the direct renderer's shaping snapshot from persisted reader settings. */
 object LegacyReaderPaginationStyleFactory : KoinComponent {
     private val readSettings: ReadSettingsGateway by inject()
-    private val themeSettings: ThemeSettingsGateway by inject()
+    private val appUiConfiguration: AppUiConfigurationGateway by inject()
     fun create(): ReaderAndroidPaginationStyle {
         val settings = readSettings.currentSettings
-        val isEInkMode = themeSettings.currentSettings.appTheme == "4"
+        val isEInkMode = appUiConfiguration.currentConfiguration.isEInkTheme
         val bodyStyle = ReaderTextStyle(
             colorArgb = ReadBookConfig.textColor,
             fontSizePx = ReadBookConfig.textSize.toFloat().spToPx(),
@@ -50,7 +50,7 @@ object LegacyReaderPaginationStyleFactory : KoinComponent {
         )
         val titleStyle = bodyStyle.copy(
             colorArgb = ReadBookConfig.resolvedTitleColor.takeIf { it != 0 } ?: bodyStyle.colorArgb,
-            fontSizePx = ReadBookConfig.titleSize.toFloat().spToPx(),
+            fontSizePx = ReadBookConfig.resolvedTitleSize.toFloat().spToPx(),
             fontPath = ReadBookConfig.titleFont.takeIf(String::isNotBlank) ?: bodyStyle.fontPath,
             fontWeight = resolveWeight(ReadBookConfig.titleBold),
         )
@@ -58,6 +58,7 @@ object LegacyReaderPaginationStyleFactory : KoinComponent {
         val bodyPaint = ReaderAndroidPaintFactory.createTextPaint(bodyStyle).apply { this.letterSpacing = letterSpacing }
         val titlePaint = ReaderAndroidPaintFactory.createTextPaint(titleStyle).apply { this.letterSpacing = letterSpacing }
         return ReaderAndroidPaginationStyle(
+            density = appCtx.resources.displayMetrics.density,
             columnMode = ReaderColumnMode.fromPreference(settings.doubleHorizontalPage),
             isTablet = appCtx.isPad,
             isScroll = ReadBook.pageAnim() == 3,
@@ -109,7 +110,8 @@ object LegacyReaderPaginationStyleFactory : KoinComponent {
         )
     }
 
-    private fun resolveWeight(configured: Int): Int = when (configured) {
+    /** 字重配置的口径（0=常规 / 1=加粗 / 2=细 / 100..900=直接值）：预览与正文共用这一份。 */
+    fun resolveWeight(configured: Int): Int = when (configured) {
         1 -> 900
         2 -> 300
         in 100..900 -> configured

@@ -9,7 +9,6 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,11 +24,11 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -45,9 +44,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import io.legado.app.R
 import io.legado.app.data.entities.BookGroup
-import io.legado.app.ui.book.group.GroupDeleteAction
+import io.legado.app.ui.book.group.GroupDeleteConfirmDialog
 import io.legado.app.ui.book.group.GroupEditContent
-import io.legado.app.ui.book.group.GroupResetCoverAction
+import io.legado.app.ui.book.group.groupDeleteAction
+import io.legado.app.ui.book.group.groupResetCoverAction
 import io.legado.app.ui.book.group.GroupViewModel
 import io.legado.app.ui.main.bookshelf.autoGroup.AiAutoGroupSheet
 import io.legado.app.ui.tagGroupRule.TagGroupRuleEditSheet
@@ -55,16 +55,16 @@ import io.legado.app.ui.tagGroupRule.TagGroupRuleIntent
 import io.legado.app.ui.tagGroupRule.TagGroupRuleViewModel
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.widget.components.TinySwitch
-import io.legado.app.ui.widget.components.button.series.MediumTonalButton
 import io.legado.app.ui.widget.components.card.GlassCard
 import io.legado.app.ui.widget.components.icon.AppIcon
 import io.legado.app.ui.widget.components.icon.AppIcons
-import io.legado.app.ui.widget.components.menuItem.RoundDropdownMenu
-import io.legado.app.ui.widget.components.menuItem.RoundDropdownMenuItem
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
+import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
+import io.legado.app.ui.widget.components.modalBottomSheet.SheetMenuAction
 import io.legado.app.ui.widget.components.reorderAccessibility
 import io.legado.app.ui.widget.components.text.AppText
 import io.legado.app.utils.move
+import kotlinx.collections.immutable.persistentListOf
 import org.koin.androidx.compose.koinViewModel
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.ReorderableLazyGridState
@@ -88,11 +88,15 @@ fun GroupManageSheet(
     var editingGroup by remember { mutableStateOf<BookGroup?>(null) }
     var isEditing by remember { mutableStateOf(false) }
     var coverPath by remember(editingGroup) { mutableStateOf(editingGroup?.cover) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
+    val deletableGroup = editingGroup?.takeIf {
+        isEditing && (it.groupId > 0 || it.groupId == Long.MIN_VALUE)
+    }
 
     var editingTagRule by remember { mutableStateOf<io.legado.app.data.entities.TagGroupRule?>(null) }
     var showTagRuleEdit by remember { mutableStateOf(false) }
     var showAiAutoGroup by remember { mutableStateOf(false) }
-    var aiAutoGroupSessionKey by rememberSaveable { mutableStateOf(0L) }
+    var aiAutoGroupSessionKey by rememberSaveable { mutableLongStateOf(0L) }
 
     var editingGroupTagRule by remember { mutableStateOf<io.legado.app.data.entities.TagGroupRule?>(null) }
 
@@ -129,75 +133,58 @@ fun GroupManageSheet(
         show = show,
         onDismissRequest = onDismissRequest,
         title = if (!isEditing) stringResource(R.string.group_manage) else stringResource(R.string.group_edit),
-        startAction = editingGroup?.takeIf {
-            isEditing && (it.groupId > 0 || it.groupId == Long.MIN_VALUE)
-        }?.let { group ->
-            {
-                GroupDeleteAction(
-                    group = group,
-                    onDismissRequest = {
-                        editingGroup = null
-                        isEditing = false
-                    },
-                    viewModel = viewModel
-                )
-            }
+        startSheetAction = deletableGroup?.let {
+            groupDeleteAction(onRequestDelete = { showDeleteDialog = true })
         },
-        endAction = {
-            if (!isEditing) {
-                Box {
-                    var showMenu by remember { mutableStateOf(false) }
-                    MediumTonalButton(
-                        onClick = { showMenu = true },
+        endSheetAction = if (!isEditing) {
+            SheetAction(
+                icon = Icons.Default.Add,
+                contentDescription = stringResource(R.string.add),
+                menu = persistentListOf(
+                    SheetMenuAction(
+                        id = "group_add",
+                        label = stringResource(R.string.group_add),
                         icon = Icons.Default.Add,
-                        contentDescription = stringResource(R.string.add),
-                    )
-                    RoundDropdownMenu(expanded = showMenu, onDismissRequest = { showMenu = false }) {
-                        RoundDropdownMenuItem(
-                            text = stringResource(R.string.group_add),
-                            leadingIcon = { Icon(Icons.Default.Add, null) },
-                            onClick = {
-                                showMenu = false
-                                editingGroup = null
-                                coverPath = null
-                                isEditing = true
-                            }
-                        )
-                        RoundDropdownMenuItem(
-                            text = stringResource(R.string.ai_auto_group),
-                            leadingIcon = { Icon(Icons.Default.AutoAwesome, null) },
-                            onClick = {
-                                showMenu = false
-                                aiAutoGroupSessionKey += 1L
-                                showAiAutoGroup = true
-                            }
-                        )
-                        RoundDropdownMenuItem(
-                            text = stringResource(R.string.tag_group_add_rule),
-                            leadingIcon = { Icon(Icons.Default.Add, null) },
-                            onClick = {
-                                showMenu = false
-                                editingTagRule = null
-                                showTagRuleEdit = true
-                            }
-                        )
-                        RoundDropdownMenuItem(
-                            text = stringResource(R.string.tag_group_sync),
-                            leadingIcon = { Icon(Icons.Default.Sync, null) },
-                            onClick = {
-                                showMenu = false
-                                tagGroupRuleViewModel.onIntent(TagGroupRuleIntent.SyncGroups)
-                            }
-                        )
-                    }
-                }
-            } else {
-                GroupResetCoverAction(
-                    group = editingGroup,
-                    onCoverPathChange = { coverPath = it },
-                    viewModel = viewModel
-                )
-            }
+                        onClick = {
+                            editingGroup = null
+                            coverPath = null
+                            isEditing = true
+                        },
+                    ),
+                    SheetMenuAction(
+                        id = "ai_auto_group",
+                        label = stringResource(R.string.ai_auto_group),
+                        icon = Icons.Default.AutoAwesome,
+                        onClick = {
+                            aiAutoGroupSessionKey += 1L
+                            showAiAutoGroup = true
+                        },
+                    ),
+                    SheetMenuAction(
+                        id = "tag_group_add_rule",
+                        label = stringResource(R.string.tag_group_add_rule),
+                        icon = Icons.Default.Add,
+                        onClick = {
+                            editingTagRule = null
+                            showTagRuleEdit = true
+                        },
+                    ),
+                    SheetMenuAction(
+                        id = "tag_group_sync",
+                        label = stringResource(R.string.tag_group_sync),
+                        icon = Icons.Default.Sync,
+                        onClick = {
+                            tagGroupRuleViewModel.onIntent(TagGroupRuleIntent.SyncGroups)
+                        },
+                    ),
+                ),
+            )
+        } else {
+            groupResetCoverAction(
+                group = editingGroup,
+                onCoverPathChange = { coverPath = it },
+                viewModel = viewModel
+            )
         }
     ) {
         AnimatedContent(
@@ -285,6 +272,17 @@ fun GroupManageSheet(
             onDismissRequest = { showAiAutoGroup = false }
         )
     }
+
+    GroupDeleteConfirmDialog(
+        show = showDeleteDialog,
+        group = deletableGroup,
+        onDismiss = { showDeleteDialog = false },
+        onDeleted = {
+            editingGroup = null
+            isEditing = false
+        },
+        viewModel = viewModel,
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)

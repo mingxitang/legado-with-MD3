@@ -40,6 +40,10 @@ data class ReadAloudPlayerUiState(
      */
     val readAloudRunning: Boolean = false,
     val speed: Int = 10,
+    /** 跟随系统 TTS 语速；开启时 [speed] 不参与下发，滑杆保持禁用。 */
+    val ttsFollowSys: Boolean = true,
+    /** 当前朗读链路的最终播放倍率上限；系统 TTS 8.5×，HTTP/ExoPlayer 8.0×。 */
+    val maxPlaybackSpeed: Float = 8.5f,
     val timerMinutes: Int = 0,
     /** 分钟定时到点后读完本章再停；只对分钟模式有意义。 */
     val finishCurrentChapterAfterTimer: Boolean = false,
@@ -49,11 +53,26 @@ data class ReadAloudPlayerUiState(
     val timerChapters: Int = 0,
     val bgMode: Int = 0,
     val activeSheet: ReadAloudPlayerSheet? = null,
+    val voices: ImmutableList<ReadAloudVoiceItemUi> = persistentListOf(),
+)
+
+@Stable
+data class ReadAloudVoiceItemUi(
+    val id: String,
+    val name: String,
+    val engineType: String,
+    /** 引擎分组键的一部分：只有 system 会为空。 */
+    val engineId: String = "",
+    val engineName: String,
+    val isSelected: Boolean = false,
+    /** 引擎级条目（没有具体 speaker），在音色列表里作为该引擎的默认音色。 */
+    val isEngineDefault: Boolean = false,
 )
 
 sealed interface ReadAloudPlayerSheet {
     data object Speed : ReadAloudPlayerSheet
     data object Timer : ReadAloudPlayerSheet
+    data object Voice : ReadAloudPlayerSheet
 }
 
 sealed interface ReadAloudPlayerIntent {
@@ -71,6 +90,9 @@ sealed interface ReadAloudPlayerIntent {
     data class SelectChapter(val index: Int) : ReadAloudPlayerIntent
     data class SetBgMode(val value: Int) : ReadAloudPlayerIntent
     data class SetSpeed(val value: Int) : ReadAloudPlayerIntent
+
+    /** 跟随系统语速开关；与经典朗读面板的 switch 同一份设置。 */
+    data class SetTtsFollowSys(val value: Boolean) : ReadAloudPlayerIntent
     data class SetTimer(val minutes: Int) : ReadAloudPlayerIntent
 
     /** 切换定时模式；切到分钟模式会清掉章节配额，反之亦然。 */
@@ -84,6 +106,7 @@ sealed interface ReadAloudPlayerIntent {
     data class OpenSheet(val sheet: ReadAloudPlayerSheet) : ReadAloudPlayerIntent
     data object DismissSheet : ReadAloudPlayerIntent
     data class SeekTo(val chapterPosition: Int) : ReadAloudPlayerIntent
+    data class SelectVoice(val voiceId: String) : ReadAloudPlayerIntent
 }
 
 sealed interface ReadAloudPlayerEffect {

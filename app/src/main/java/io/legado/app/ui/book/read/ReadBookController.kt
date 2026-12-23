@@ -41,13 +41,16 @@ import io.legado.app.feature.reader.core.navigation.ReaderPageContext
 import io.legado.app.feature.reader.core.navigation.ReaderPageNavigator
 import io.legado.app.feature.reader.core.navigation.ReaderPartialPagePolicy
 import io.legado.app.feature.reader.core.readaloud.ReaderVisibleTextPosition
+import io.legado.app.domain.model.readaloud.ReadAloudProgress
 import io.legado.app.feature.reader.core.selection.ReaderSearchMatcher
 import io.legado.app.feature.reader.core.selection.ReaderSearchRequest
 import io.legado.app.feature.reader.core.selection.ReaderSelection
 import io.legado.app.feature.reader.core.selection.ReaderSelectionMenuAnchor
 import io.legado.app.feature.reader.core.transition.ReaderTurnDirection
 import io.legado.app.feature.reader.legacy.LegacyReaderChapterLayoutIdentity
+import io.legado.app.feature.reader.legacy.LegacyReaderChapterPaginationResult
 import io.legado.app.feature.reader.legacy.LegacyReaderChapterPaginator
+import io.legado.app.feature.reader.legacy.LegacyReaderImageOptionsResolver
 import io.legado.app.feature.reader.legacy.LegacyReaderPageDecorationFactory
 import io.legado.app.feature.reader.legacy.LegacyReaderPaginationBatch
 import io.legado.app.feature.reader.legacy.LegacyReaderPaginationStyleFactory
@@ -57,12 +60,17 @@ import io.legado.app.feature.reader.legacy.paginateLegacyReaderChapterSafely
 import io.legado.app.feature.reader.platform.ReaderAndroidPaginationStyle
 import io.legado.app.feature.reader.platform.ReaderPerfTrace
 import io.legado.app.help.TTS
+import io.legado.app.help.book.ChapterCacheTheme
 import io.legado.app.help.book.isOnLineTxt
 import io.legado.app.help.config.ReadBookConfig
+import io.legado.app.help.config.ReadStyleResolver
+import io.legado.app.help.readaloud.cast.BgmSceneStore
 import io.legado.app.help.storage.Backup
 import io.legado.app.lib.dialogs.SelectItem
 import io.legado.app.model.CacheBook
 import io.legado.app.model.ImageProvider
+import io.legado.app.model.ParagraphBubbleRenderer
+import io.legado.app.model.ParagraphBubbleSource
 import io.legado.app.model.ReadAloud
 import io.legado.app.model.ReadBook
 import io.legado.app.model.ReadSessionState
@@ -70,11 +78,12 @@ import io.legado.app.model.analyzeRule.AnalyzeRule
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setChapter
 import io.legado.app.model.analyzeRule.AnalyzeRule.Companion.setCoroutineContext
 import io.legado.app.model.analyzeRule.AnalyzeUrl.Companion.paramPattern
+import io.legado.app.model.localBook.LocalBookSemanticHtml
+import io.legado.app.help.book.isLocal
 import io.legado.app.model.reader.ReaderChapterInput
 import io.legado.app.receiver.NetworkChangedListener
 import io.legado.app.receiver.TimeBatteryReceiver
 import io.legado.app.service.BaseReadAloudService
-import io.legado.app.ui.association.OpenUrlConfirmActivity
 import io.legado.app.ui.book.read.page.entities.PageDirection
 import io.legado.app.ui.login.SourceLoginJsExtensions
 import io.legado.app.ui.widget.PopupAction
@@ -116,16 +125,23 @@ import java.util.concurrent.ConcurrentHashMap
 
 
 /**
- * Encapsulates all the reader logic that used to be in ReadBookActivity.
- * This allows ReadBookRouteScreen to be hosted in any Activity (ReadBookActivity or MainActivity).
+ * 阅读路由控制器：聚合原先分散在 ReadBookActivity 里的阅读页逻辑，
+ * 使 ReadBookRouteScreen 可以托管在任意 Activity（ReadBookActivity 或 MainActivity）。
  */
 class ReadBookController(
     val activity: AppCompatActivity,
     val viewModel: ReadBookViewModel,
     private val readerSessionViewModel: ReaderSessionViewModel,
+    /**
+     * 本路由初次要打开的书，在首次组合时随构造传入（见 MainNavGraph 阅读页入口）。
+     * 空表示「最后读过的那本」（朗读通知的进入方式），此时不设闸门。
+     */
+    private val routeBookUrl: String? = null,
 ) : ReadBookRouteHost,
     ReadBookInputHandler,
     ReadBook.ReaderRenderCallback {
+
+    private var routeInitialized = false
 
     private val readSettingsGateway get() = org.koin.core.context.GlobalContext.get().get<io.legado.app.domain.gateway.ReadSettingsGateway>()
     private val aloudSettingsGateway get() = org.koin.core.context.GlobalContext.get().get<io.legado.app.domain.gateway.ReadAloudSettingsGateway>()
@@ -135,11 +151,11 @@ class ReadBookController(
         relayoutContent = ReadBook::relayoutContent,
     )
 
-    // Fallback handler for effects not yet migrated to controller
+    // 本类未处理的 Effect 交给这个宿主注册的兜底回调
     var onUnhandledEffect: (ReadBookEffect) -> Unit = {}
     var onClose: (() -> Unit)? = null
 
-    // Page state — moved from Activity
+    // 页面状态
     var pageChanged: Boolean = false
         private set
 
@@ -147,23 +163,73 @@ class ReadBookController(
         pageChanged = false
     }
 
-    private val readerImageCache = object : LruCache<String, android.graphics.Bitmap>(32 * 1024 * 1024) {
+    private val readerImageCache = object : LruCache<String, android.graphics.Bitmap>(READER_IMAGE_CACHE_BASE_BYTES) {
         override fun sizeOf(key: String, value: android.graphics.Bitmap): Int = value.allocationByteCount
     }
     private val readerImageLoads = ConcurrentHashMap<String, Deferred<android.graphics.Bitmap?>>()
     private val readerImageGenerations = ConcurrentHashMap<String, Long>()
+    private var lastImageRefreshGeneration = 0L
     private var readerImageLoadJob = SupervisorJob()
     private val readerImageRefreshMutex = Mutex()
     private var readerChapterInputPublishJob: Job? = null
+    private val themeRefresh = ReaderThemeRefresh(activity.lifecycleScope)
+
+    /**
+     * 图片缓存容量上限，取堆上限的四分之一（并夹在固定上限内）。
+     *
+     * 大图 epub 一张 2048×1516 的图解码后约 12MB，滚动模式窗口内的四页必须同时留在缓存里，
+     * 32MB 的固定容量会被反复穿透。上限只是"允许的上界"，不预分配内存。
+     */
+    private val readerImageCacheLimitBytes: Int by lazy {
+        val heapBudget = (Runtime.getRuntime().maxMemory() / 4)
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt()
+        minOf(READER_IMAGE_CACHE_MAX_BYTES, heapBudget).coerceAtLeast(READER_IMAGE_CACHE_BASE_BYTES)
+    }
+
+    /**
+     * 按窗口内图片调整缓存容量：一次绘制记录会画完窗口四页，任何一张被淘汰就只能画回
+     * 灰占位（#2547）。只增不减——`LruCache.maxSize` 变大不会立即占内存，缩回反而让
+     * 下一次换窗再抖一遍。
+     */
+    private fun ensureReaderImageCacheCapacity(window: ReaderPageWindow) {
+        val windowImageBounds = listOfNotNull(
+            window.previous,
+            window.current,
+            window.next,
+            window.nextPlus,
+        ).asSequence()
+            .flatMap { page -> page.elements.asSequence().filterIsInstance<ReaderElement.Image>() }
+            // 同一 source 在 ImageProvider 里只解码一份，按 source 去重才不会重复计账
+            .distinctBy(ReaderElement.Image::source)
+            .map(ReaderElement.Image::bounds)
+            .toList()
+        val target = ReaderImageCachePolicy.targetCapacityBytes(
+            windowImageBounds = windowImageBounds,
+            baseBytes = READER_IMAGE_CACHE_BASE_BYTES,
+            limitBytes = readerImageCacheLimitBytes,
+        )
+        if (target > readerImageCache.maxSize()) {
+            readerImageCache.resize(target)
+        }
+    }
+
+    private companion object {
+        /** 基础容量：纯文字章节不该因为"阅读器缓存"就占住大内存。 */
+        const val READER_IMAGE_CACHE_BASE_BYTES = 32 * 1024 * 1024
+
+        /** 自适应扩容的硬上限；`LruCache.maxSize` 只是上界，不预分配。 */
+        const val READER_IMAGE_CACHE_MAX_BYTES = 128 * 1024 * 1024
+    }
 
     private fun readerImageCacheKey(
         element: ReaderElement.Image,
         generation: Long = readerImageGenerations[element.source] ?: 0L,
-    ): String =
-        ReaderImageCachePolicy.withGeneration(
-            ReaderImageCachePolicy.key(element),
-            generation,
-        )
+        fingerprint: String? = ReadBook.chapterThemeFingerprint,
+    ): String {
+        val key = ReaderImageCachePolicy.withGeneration(ReaderImageCachePolicy.key(element), generation)
+        return if (fingerprint != null && ChapterCacheTheme.isHttpImage(element.source)) "$key|theme=$fingerprint" else key
+    }
 
     fun cachedReaderImage(element: ReaderElement.Image): android.graphics.Bitmap? =
         readerImageCache.get(readerImageCacheKey(element))?.takeUnless(android.graphics.Bitmap::isRecycled)
@@ -191,40 +257,32 @@ class ReadBookController(
     private suspend fun replaceReaderImages(sources: Set<String>) =
         readerImageRefreshMutex.withLock {
             if (sources.isEmpty()) return@withLock
-            val targetGenerations = sources.associateWith { source ->
-                (readerImageGenerations[source] ?: 0L) + 1L
-        }
+            // A superseded refresh may have decoded a bitmap without publishing its generation.
+            val generation = ++lastImageRefreshGeneration
             val elementsBySource = directReaderPages
                 .asSequence()
                 .flatMap { page ->
                     page.elements.asSequence().filterIsInstance<ReaderElement.Image>()
                 }
-                .filter { it.source in targetGenerations }
+                .filter { it.source in sources }
                 .distinctBy { element ->
                     "${element.source}|${element.bounds.width.toInt()}|${element.bounds.height.toInt()}"
                 }
                 .groupBy(ReaderElement.Image::source)
             val readySources = buildSet {
                 elementsBySource.forEach { (source, elements) ->
-                    val generation = targetGenerations.getValue(source)
                     val allLoaded = elements.all { element ->
-                        loadReaderImage(element, readerImageCacheKey(element, generation))
+                        loadReaderImage(element, generation)
                             ?.takeUnless(ImageProvider::isErrorBitmap) != null
                     }
                     if (allLoaded) {
                         add(source)
-                    } else {
-                        // The target generation has not been published, so retaining its error
-                        // placeholder would make a later refresh reuse it instead of retrying.
-                        elements.forEach { element ->
-                            readerImageCache.remove(readerImageCacheKey(element, generation))
-                        }
                     }
                 }
             }
             if (readySources.isEmpty()) return@withLock
             readySources.forEach { source ->
-                readerImageGenerations[source] = targetGenerations.getValue(source)
+                readerImageGenerations[source] = generation
             }
         val revisionSalt = System.nanoTime()
         var changed = false
@@ -240,12 +298,16 @@ class ReadBookController(
     }
 
     /**
-     * Theme-style selection path, mirroring the legacy View's `[1, 2, 5]`: re-fetch the inline
-     * images of the current window, then reload the chapter so the new style's colors and page
-     * geometry replace the old ones. [replaceReaderImages] publishes the replacement bitmaps
-     * before the affected pages are invalidated, so no placeholder frame is shown.
+     * 当前阅读配色为夜间时，高亮规则使用夜间色。
+     *
+     * 排版身份与分页任务各取一次都走这里，避免两处各写一遍 `isNightTheme` 推断而算出
+     * 不同的结果（旧页按一套颜色、新页按另一套）。
      */
-    private fun refreshInlineImagesThenReload() {
+    private fun highlightColorMode(): Boolean =
+        ReadStyleResolver.currentMode() == ReadStyleResolver.ReadStyleMode.Night
+
+    /** Capture image URLs before invalidating the window, including URLs shared by several pages. */
+    private suspend fun refreshVisibleInlineImages(isCurrent: () -> Boolean = { true }) {
         val sources = _readerPageWindow.value
             .let { window ->
                 listOfNotNull(
@@ -260,35 +322,67 @@ class ReadBookController(
             .filterIsInstance<ReaderElement.Image>()
             .map(ReaderElement.Image::source)
             .toSet()
+        if (sources.isNotEmpty()) {
+            val refreshed = viewModel.refreshImageFiles(sources)
+            if (isCurrent()) replaceReaderImages(refreshed)
+        }
+    }
+
+    private fun refreshInlineImagesThenReload() {
         activity.lifecycleScope.launch {
-            if (sources.isNotEmpty()) {
-                replaceReaderImages(viewModel.refreshImageFiles(sources))
-            }
+            refreshVisibleInlineImages()
             if (viewModel.isInitFinish) ReadBook.loadContent(resetPageOffset = false)
+        }
+    }
+
+    private fun scheduleThemeRefresh(forceImages: Boolean = false): Boolean {
+        val book = ReadBook.book ?: return false
+        val source = ReadBook.bookSource
+        val fingerprint = ChapterCacheTheme.current(source)?.fingerprint
+        if (fingerprint == null) {
+            themeRefresh.cancel()
+            return false
+        }
+        fun isCurrent() = ReadBook.book?.bookUrl == book.bookUrl &&
+            ReadBook.bookSource?.bookSourceUrl == source?.bookSourceUrl &&
+            ChapterCacheTheme.current(ReadBook.bookSource)?.fingerprint == fingerprint
+
+        return themeRefresh.schedule(book.bookUrl, fingerprint, ReadBook.chapterThemeFingerprint, forceImages) {
+            if (!isCurrent()) return@schedule
+            refreshVisibleInlineImages(::isCurrent)
+            if (!isCurrent()) return@schedule
+            if (ReadBook.invalidateChapterThemeIfChanged()) rebuildDirectReaderPages()
+            if (viewModel.isInitFinish) {
+                ReadBook.loadContent(resetPageOffset = false, preserveReadAloudPosition = true)
+            }
         }
     }
 
     /** Android image capability used by the Compose Canvas renderer. */
     suspend fun loadReaderImage(element: ReaderElement.Image): android.graphics.Bitmap? {
-        return loadReaderImage(element, readerImageCacheKey(element))
+        return loadReaderImage(element, readerImageGenerations[element.source] ?: 0L)
     }
 
     private suspend fun loadReaderImage(
         element: ReaderElement.Image,
-        key: String,
+        generation: Long,
     ): android.graphics.Bitmap? {
+        val book = ReadBook.book ?: return null
+        val source = ReadBook.bookSource
+        val theme = ChapterCacheTheme.forImage(source, element.source)
+        val key = readerImageCacheKey(element, generation, theme?.fingerprint)
         readerImageCache.get(key)?.takeUnless(android.graphics.Bitmap::isRecycled)
             ?.let { return it }
         val candidate = CoroutineScope(readerImageLoadJob + IO).async(start = CoroutineStart.LAZY) {
-            readerImageCache.get(key)?.takeUnless(android.graphics.Bitmap::isRecycled) ?: ReadBook.book?.let { book ->
-                ImageProvider.getImage(
-                    book = book,
-                    src = element.source,
-                    width = element.bounds.width.toInt().coerceAtLeast(1),
-                    height = element.bounds.height.toInt().coerceAtLeast(1),
-                ).takeUnless(android.graphics.Bitmap::isRecycled)?.also { bitmap ->
-                    readerImageCache.put(key, bitmap)
-                }
+            readerImageCache.get(key)?.takeUnless(android.graphics.Bitmap::isRecycled) ?: ImageProvider.loadReaderBitmap(
+                book = book,
+                bookSource = source,
+                src = element.source,
+                width = element.bounds.width.toInt().coerceAtLeast(1),
+                height = element.bounds.height.toInt().coerceAtLeast(1),
+                theme = theme,
+            ).takeUnless(android.graphics.Bitmap::isRecycled)?.also { bitmap ->
+                if (theme == null || !ImageProvider.isErrorBitmap(bitmap)) readerImageCache.put(key, bitmap)
             }
         }
         val shared = readerImageLoads.putIfAbsent(key, candidate) ?: candidate.also { created ->
@@ -343,6 +437,8 @@ class ReadBookController(
     val composePageTurns = _composePageTurns.asSharedFlow()
     private val _composeSelectionCancels = MutableSharedFlow<Unit>(extraBufferCapacity = 16)
     val composeSelectionCancels = _composeSelectionCancels.asSharedFlow()
+    private val _composeSelectionExtensions = MutableSharedFlow<ReaderSelection>(extraBufferCapacity = 1)
+    val composeSelectionExtensions = _composeSelectionExtensions.asSharedFlow()
 
     /** 宿主要求画布建立选区（全文搜索命中），对照旧 View 的"搜索结果即真选区"。 */
     private val _composeSelections = MutableSharedFlow<ReaderSelection>(extraBufferCapacity = 4)
@@ -360,7 +456,7 @@ class ReadBookController(
     private var composeSelection: ReaderSelection? = null
     private var searchSelection: ReaderSelection? = null
     private var pendingSearchNavigation: ReadBookEffect.NavigateToSearchResult? = null
-    private var readAloudPosition: Pair<Int, Int>? = null
+    private var readAloudPosition: ReaderVisibleTextPosition? = null
     private var composeVisibleBodyTextPositionProvider: (() -> ReaderVisibleTextPosition?)? = null
     private var composeImageClickAt = 0L
     private var composeImageDoubleClick = false
@@ -405,8 +501,13 @@ class ReadBookController(
 
     private fun directReaderPageContext(index: Int): ReaderPageContext? {
         val page = directReaderPages.getOrNull(index) ?: return null
+        val input = ReadBook.readerChapterInputFor(page.id.chapterIndex) ?: return null
+        val owner = if (page.id.chapterIndex in directReaderStreamingChapters) {
+            readerChapterPaginationJobs[page.id.chapterIndex]?.identity
+        } else paginatedChapterIdentities[page.id.chapterIndex]
+        if (owner != null && owner.sourceHash != input.sourceHash) return null
         return directReaderPageContexts.getOrPut(page.id) {
-            ReaderPageNavigator.pageContext(directReaderPages, index) ?: return null
+            ReaderPageNavigator.pageContext(directReaderPages, index, input.source.semanticContent) ?: return null
         }
     }
     private var directReaderChapterPageCounts = emptyMap<Int, Int>()
@@ -438,8 +539,8 @@ class ReadBookController(
 
     init {
         readerSessionViewModel.submitBackground(_readerBackground.value)
-        // Background decoding waits for the first measured reading viewport. Decoding once with
-        // display metrics here was commonly cancelled by the real content bounds a frame later.
+        // 背景图解码要等首个实测阅读视口：用 display metrics 抢先解一次，通常会被
+        // 一帧后的真实内容边界取消，白解码一遍
     }
 
     fun dismissTextActionMenu() {
@@ -450,6 +551,7 @@ class ReadBookController(
     private val popupAction by lazy { PopupAction(activity) }
     private var screenTimeOut: Long = 0
     private var appliedDarkTheme: Boolean? = null
+    private var appliedReadTheme: ReadStyleResolver.ReadStyleMode? = null
     private val originalRequestedOrientation = activity.requestedOrientation
     private val originalScreenBrightness = activity.window.attributes.screenBrightness
     private val originalKeepScreenOn =
@@ -525,6 +627,7 @@ class ReadBookController(
         if (previous?.id != next?.id || previous?.layoutRevision != next?.layoutRevision) {
             cancelReaderImageLoadsExcept(activeReaderImageKeys(value))
         }
+        ensureReaderImageCacheCapacity(value)
         _readerPageWindow.value = value
         readerSessionViewModel.submitPageWindow(value)
         return value
@@ -541,6 +644,7 @@ class ReadBookController(
     }
 
     fun onComposeRendererDetached() {
+        themeRefresh.cancel()
         ReadBook.unregisterRender(this)
         readerChapterInputPublishJob?.cancel()
         readerChapterInputPublishJob = null
@@ -560,11 +664,7 @@ class ReadBookController(
         composeSelectedText = resolvedText
         val requestVersion = ++textMenuRequestVersion
         activity.lifecycleScope.launch {
-            val items = getActionMenuItems().filterNot {
-                selection.includesTitle && it.id in setOf(
-                    R.id.menu_mark, R.id.menu_ai_clean, R.id.menu_ai_rewrite,
-                )
-            }
+            val items = getActionMenuItems().forSelection(selection.includesTitle)
             if (textMenuRequestVersion != requestVersion) return@launch
             _textMenuState.value = TextMenuState(
                 selectedText = resolvedText,
@@ -582,10 +682,22 @@ class ReadBookController(
         is ReaderElement.Text -> when {
             element.markingId != null -> { onMarkingClick(element.markingId); true }
             element.link != null -> {
-                activity.startActivity(Intent(activity, OpenUrlConfirmActivity::class.java).putExtra("uri", element.link))
+                handleComposeLinkClick(element.link)
                 true
             }
             else -> false
+        }
+        is ReaderElement.RoleCast -> {
+            // 多角色分配：点击胶囊打开分配弹层（确认/取消后重排当前章）
+            viewModel.onIntent(
+                ReadBookIntent.ShowSheet(ReadBookSheet.RoleCast(element.quoteOrdinal)),
+            )
+            true
+        }
+
+        is ReaderElement.BgmScene -> {
+            viewModel.onIntent(ReadBookIntent.ShowSheet(ReadBookSheet.BgmScene(element.paragraphIndex)))
+            true
         }
         is ReaderElement.Image -> handleComposeImageClick(element)
         is ReaderElement.Review -> { activity.toastOnUi("Button Pressed!"); true }
@@ -593,6 +705,20 @@ class ReadBookController(
         is ReaderElement.Spacer -> false
         is ReaderElement.ParagraphMarker -> false
         is ReaderElement.Rule -> false
+    }
+
+    private fun handleComposeLinkClick(rawLink: String): Boolean {
+        val book = ReadBook.book ?: return false
+        val link = LocalBookSemanticHtml.resolveReaderLink(rawLink, book.isLocal,
+            ReadBook.readerChapterInputWindow.current?.chapter?.url.orEmpty()) ?: return false
+        if (LocalBookSemanticHtml.isExternalLink(link)) {
+            viewModel.onIntent(
+                ReadBookIntent.ShowDialog(ReadBookDialog.ConfirmOpenExternalUrl(link))
+            )
+        } else {
+            viewModel.openInternalBookLink(link)
+        }
+        return true
     }
 
     fun onComposeReaderElementLongPress(element: ReaderElement, x: Float, y: Float): Boolean {
@@ -604,7 +730,7 @@ class ReadBookController(
     fun showComposeActionMenu() {
         val state = viewModel.uiState.value
         when {
-            BaseReadAloudService.isRun -> viewModel.onIntent(ReadBookIntent.ReadAloudAction)
+            ReadBook.isCurrentBookReadAloud -> viewModel.onIntent(ReadBookIntent.ReadAloudAction)
             isAutoPage -> viewModel.onIntent(ReadBookIntent.OpenReadMenuRoute(ReadBookMenuRoute.AutoRead))
             state.isShowingSearchResult -> viewModel.onIntent(ReadBookIntent.ShowSearchMenu)
             else -> viewModel.onIntent(ReadBookIntent.ShowMenu)
@@ -654,19 +780,30 @@ class ReadBookController(
         val debounce = now - composeImageClickAt < 300L
         composeImageClickAt = now
         composeImageDoubleClick = if (debounce) !composeImageDoubleClick else false
+        val action = image.action?.takeIf(String::isNotBlank)
         return when (readSettingsGateway.currentSettings.clickImgWay) {
-            "1" -> { viewModel.onIntent(ReadBookIntent.ShowSheet(ReadBookSheet.Photo(image.source))); true }
-            "2" -> if (!debounce && ReadBook.book?.isOnLineTxt == true) {
-                image.action?.takeIf(String::isNotBlank)?.let { clickImg(it, image.source); true }
-                    ?: oldClickImg(image.source)
-            } else false
+            // 气泡没有磁盘文件，放进大图预览只会是一张错误占位图：有动作就执行动作，否则吞掉点击
+            "1" -> if (ParagraphBubbleRenderer.isBubbleSrc(image.source)) {
+                action?.let { clickImg(it, image.source) }
+                true
+            } else {
+                viewModel.onIntent(ReadBookIntent.ShowSheet(ReadBookSheet.Photo(image.source)))
+                true
+            }
+            "2" -> when {
+                ReadBook.book?.isOnLineTxt != true -> image.link?.let(::handleComposeLinkClick) == true
+                debounce -> false
+                else -> action?.let { clickImg(it, image.source); true } ?: oldClickImg(image.source)
+            }
             "3" -> false
             "4" -> if (composeImageDoubleClick) {
-                image.action?.takeIf(String::isNotBlank)?.let { clickImg(it, image.source); true } ?: false
+                action?.let { clickImg(it, image.source); true } ?: false
             } else true
-            else -> if (!debounce) {
-                image.action?.takeIf(String::isNotBlank)?.let { clickImg(it, image.source); true } ?: false
-            } else false
+            else -> when {
+                action == null -> image.link?.let(::handleComposeLinkClick) == true
+                debounce -> false
+                else -> { clickImg(action, image.source); true }
+            }
         }
     }
 
@@ -712,6 +849,13 @@ class ReadBookController(
         ReaderPerfTrace.marker("viewport.published")
     }
 
+    /** 开书初始化前隔离上一会话；初始化后当前会话可以因换源而改变 URL。 */
+    private fun isReaderSessionStale(): Boolean = isReaderOpeningSessionStale(
+        routeBookUrl = routeBookUrl,
+        currentBookUrl = ReadBook.book?.bookUrl,
+        isRouteInitialized = routeInitialized,
+    )
+
     private fun publishReaderPageWindow(
         paginationStyle: ReaderAndroidPaginationStyle? = null,
         paginationEnvironmentPublished: Boolean = false,
@@ -720,6 +864,12 @@ class ReadBookController(
         val width = viewport.widthPx
         val height = viewport.heightPx
         if (width <= 0 || height <= 0) return
+        // 开书路由的首帧早于会话切换：`ReadBook` 里可能还是上一本书的章节，照它分页会把
+        // 别人的正文画进这本书的面板。装载完成后由正常发布接替这张占位窗。
+        if (isReaderSessionStale()) {
+            publishLoadingReaderWindow()
+            return
+        }
         publishDirectReaderPageWindow(
             width = width,
             height = height,
@@ -737,8 +887,20 @@ class ReadBookController(
         // reader's `TextPageFactory.curPage` always yields a fallback page
         // (`currentChapter.getPage(pageIndex) ?: TextPage(title = it.title).format()`), so rapid
         // chapter turns should show a loading page rather than a blank surface.
-        if (!currentInputIsReady &&
-            _readerPageWindow.value.current?.id?.chapterIndex != ReadBook.durChapterIndex
+        // 判据还要认“文案变了”和“msg 优先”：占位页只按章节号判重时，ReadBook.msg 里的
+        // 失败原因（打开本地书籍出错 / LoadTocError）刷不出来；而旧 View 的 msg 是最高优先
+        // 级（见 ReaderPartialPagePolicy.shouldPublishLoadingPlaceholder），正文已排好时
+        // 也会整页换成消息页，“目录更新中”“换源中”因此不会被正文盖住。
+        val visiblePage = _readerPageWindow.value.current
+        if (ReaderPartialPagePolicy.shouldPublishLoadingPlaceholder(
+                targetChapterIndex = ReadBook.durChapterIndex,
+                currentInputReady = currentInputIsReady,
+                visibleChapterIndex = visiblePage?.id?.chapterIndex,
+                visibleIsPlaceholder = visiblePage?.isPlaceholder == true,
+                visibleText = visiblePage?.text,
+                messageText = ReadBook.msg,
+                placeholderText = activity.getString(R.string.data_loading),
+            )
         ) {
             publishLoadingReaderWindow()
         }
@@ -793,8 +955,24 @@ class ReadBookController(
         }
         val window = ReaderPageNavigator.window(directReaderPages, index)
         // 当前章是否还在逐页流出：决定尾部要不要接"加载中"页。
-        val streamingChapter = window.current?.id?.chapterIndex
+        val currentChapterIndex = window.current?.id?.chapterIndex
+        val streamingChapter = currentChapterIndex
             ?.takeIf { it in directReaderStreamingChapters }
+
+        fun preview(page: ReaderPage?): ReaderPage? = page?.takeIf {
+            currentChapterIndex == null || ReaderPartialPagePolicy.canPreviewPage(
+                currentChapterIndex = currentChapterIndex,
+                candidateChapterIndex = it.id.chapterIndex,
+                currentChapterStreaming = streamingChapter != null,
+            )
+        }
+
+        val previousPage = preview(window.previous)
+        val nextPage = preview(window.next)
+        val nextPlusPage = preview(window.nextPlus)?.takeUnless { following ->
+            nextPage != null && nextPage.id.chapterIndex != following.id.chapterIndex &&
+                    nextPage.id.chapterIndex in directReaderStreamingChapters
+        }
         val selection = searchSelection
         val aloudPosition = readAloudPosition
         val aloudParagraphIndex = aloudPosition?.let { (chapterIndex, chapterPosition) ->
@@ -802,24 +980,24 @@ class ReadBookController(
         }
         fun highlight(page: io.legado.app.feature.reader.core.model.ReaderPage?, pageIndex: Int) = page?.let { source ->
             val chapterPageCount = directReaderChapterPageCounts[source.id.chapterIndex] ?: 0
-            val dynamicState = viewModel.uiState.value
             val contentPadding = layoutController.viewport.value?.contentPadding ?: ReaderPadding()
             val decorated = source.copy(
                 decoration = LegacyReaderPageDecorationFactory.create(
                     page = source,
                     chapterPageCount = chapterPageCount,
-                    time = dynamicState.time,
-                    batteryPercent = dynamicState.battery,
+                    time = viewModel.pageTime,
+                    batteryPercent = viewModel.pageBatteryPercent,
                     hasBookmark = hasBookmarkOnComposePage(pageIndex),
                     contentPaddingLeftPx = contentPadding.left,
                     contentPaddingTopPx = contentPadding.top,
                     contentPaddingRightPx = contentPadding.right,
                     contentPaddingBottomPx = contentPadding.bottom,
                 ),
-                revision = source.revision xor dynamicState.time.hashCode().toLong() xor dynamicState.battery.toLong(),
+                revision = source.revision xor viewModel.pageTime.hashCode().toLong()
+                    xor viewModel.pageBatteryPercent.toLong(),
             )
             val pageHasSearchSelection = selection?.chapterIndex == source.id.chapterIndex
-            val pageHasAloudParagraph = aloudPosition?.first == source.id.chapterIndex &&
+            val pageHasAloudParagraph = aloudPosition?.chapterIndex == source.id.chapterIndex &&
                 aloudParagraphIndex != null
             decorated.copy(
                 // Search/read-aloud state must not clone every glyph in the visible window:
@@ -833,12 +1011,12 @@ class ReadBookController(
                         (aloudPosition?.hashCode()?.toLong() ?: 0L),
             )
         }
-        val nextPlus = if (streamingChapter != null && window.nextPlus == null) {
+        val nextPlus = if (streamingChapter != null && nextPlusPage == null) {
             // 本章还有没成型的页：第三槽按旧 `TextPageFactory.nextPlusPage` 的 `!isCompleted`
             // 分支给"加载中"页，而不是"继续滑动以加载下一章…"（那是下一章内容之后才出现的提示）。
-            tailLoadingPage(streamingChapter)
+            tailLoadingPage(streamingChapter, if (nextPage == null) 1 else 0)
         } else {
-            highlight(window.nextPlus, index + 2)
+            highlight(nextPlusPage, index + 2)
                 ?: if (ReadBook.isScroll &&
                     ReaderPageNavigator.needsSwipeTipNextPlus(window, hasNextComposeChapter())
                 ) {
@@ -853,10 +1031,17 @@ class ReadBookController(
                 }
         }
         return ReaderPageWindow(
-            previous = highlight(window.previous, index - 1),
+            previous = highlight(previousPage, index - 1)
+                ?: if (streamingChapter != null && window.previous != null) {
+                    centeredReaderMessagePage(
+                        ReaderPageId(streamingChapter, -1),
+                        activity.getString(R.string.data_loading),
+                        readerChapterTitle(streamingChapter),
+                    )
+                } else null,
             current = highlight(window.current, index),
             // 本章还没排完时，最后一个成型页之后按旧 `nextPage` 给"加载中"页。
-            next = highlight(window.next, index + 1)
+            next = highlight(nextPage, index + 1)
                 ?: streamingChapter?.let { tailLoadingPage(it) },
             nextPlus = nextPlus,
         )
@@ -866,8 +1051,12 @@ class ReadBookController(
      * 部分排版章节的尾部承接页，对照旧 `TextPageFactory.nextPage/nextPlusPage` 在
      * `currentChapter.isCompleted == false` 时返回的 `R.string.data_loading` 页。
      */
-    private fun tailLoadingPage(chapterIndex: Int): ReaderPage? = centeredReaderMessagePage(
-        id = ReaderPageId(chapterIndex, directReaderStreamedPages[chapterIndex]?.size ?: 0),
+    private fun tailLoadingPage(chapterIndex: Int, offset: Int = 0): ReaderPage? =
+        centeredReaderMessagePage(
+            id = ReaderPageId(
+                chapterIndex,
+                (directReaderStreamedPages[chapterIndex]?.size ?: 0) + offset
+            ),
         text = activity.getString(R.string.data_loading),
         chapterTitle = readerChapterTitle(chapterIndex),
     )
@@ -914,6 +1103,7 @@ class ReadBookController(
     /** 主线程：接收一页刚成型的页，对照旧 `ReadBook.collectLayoutPages` 的按页消费。 */
     private fun onReaderPageStreamed(
         generation: Long,
+        paginationJob: Job,
         chapterIndex: Int,
         page: ReaderPage,
         traceFirstPage: Boolean = false,
@@ -921,20 +1111,15 @@ class ReadBookController(
         activity.lifecycleScope.launch(Main) {
             if (traceFirstPage) ReaderPerfTrace.marker("stream.first-page-main")
             if (generation != directReaderStreamGeneration) return@launch
+            if (readerChapterPaginationJobs[chapterIndex]?.job !== paginationJob) return@launch
             if (chapterIndex !in directReaderStreamingChapters) return@launch
             val streamed = directReaderStreamedPages.getOrPut(chapterIndex) { mutableListOf() }
             if (streamed.any { it.id == page.id }) return@launch
             streamed += page
-            val currentPage =
-                directReaderPageIndex?.let { index -> directReaderPages.getOrNull(index) }
-            directReaderPages = directReaderPages
-                .filterNot { it.id.chapterIndex == chapterIndex }
-                .plus(streamed)
-                .sortedWith(compareBy({ it.id.chapterIndex }, { it.id.pageIndex }))
-            currentPage?.let { keep ->
-                val index = directReaderPages.indexOfFirst { it === keep }
-                if (index >= 0) directReaderPageIndex = index
-            }
+            // Both lists are sorted by (chapterIndex, pageIndex); linear merge
+            // produces the same order as filterNot().plus().sortedWith() with one
+            // allocation and no sort.
+            replaceDirectReaderPages(mergeStreamedReaderPages(directReaderPages, streamed, chapterIndex))
             if (shouldPublishStreamedReaderPage(chapterIndex, page)) {
                 // 归因用：标记第一次真正发生的发布（不一定是本章第一页——发布规则要求
                 // "含 durChapterPos 的页成型"，见 shouldPublishStreamedReaderPage）。
@@ -950,22 +1135,19 @@ class ReadBookController(
     }
 
     /**
-     * 主线程：重发窗口。当前页还在别的章（邻章提前流出）时只换窗、不动阅读位置，
-     * 否则会把阅读位置提前推进到邻章。
+     * 主线程：按会话目标章重发窗口。目标页就绪后替换保留的旧章页面；邻章提前流出
+     * 只能刷新已经定位的窗口，不能在当前页尚未就绪时充当首屏。
      */
     private fun publishStreamedReaderWindow(chapterIndex: Int) {
         val currentIndex = directReaderPageIndex
-        val currentChapterIndex =
-            currentIndex?.let { directReaderPages.getOrNull(it)?.id?.chapterIndex }
-        val index = if (currentIndex != null && currentChapterIndex != chapterIndex) {
-            currentIndex
-        } else {
-            ReaderPageNavigator.locateOrNull(
+        val index = if (chapterIndex == ReadBook.durChapterIndex) {
+            ReaderPageNavigator.locateReadyPage(
                 directReaderPages,
                 chapterIndex,
                 ReadBook.durChapterPos,
-            ) ?: currentIndex ?: return
-        }
+                chapterStreaming = chapterIndex in directReaderStreamingChapters,
+            ) ?: return
+        } else currentIndex ?: return
         publishDirectReaderWindow(index)
     }
 
@@ -976,12 +1158,7 @@ class ReadBookController(
     /** 该页是否覆盖当前阅读位置（`durChapterPos`）。 */
     private fun pageCoversReadingPosition(chapterIndex: Int, page: ReaderPage): Boolean {
         if (ReadBook.durChapterIndex != chapterIndex) return false
-        val pageStart = ReaderPageNavigator.pageStart(page)
-        val pageEnd = page.elements
-            .filterIsInstance<ReaderElement.Text>()
-            .maxOfOrNull { it.chapterPosition + it.value.length.coerceAtLeast(1) }
-            ?: pageStart
-        return ReadBook.durChapterPos in pageStart..pageEnd
+        return ReaderPageNavigator.containsChapterPosition(page, ReadBook.durChapterPos)
     }
 
     private fun shouldPublishStreamedReaderPage(chapterIndex: Int, page: ReaderPage): Boolean {
@@ -1007,14 +1184,14 @@ class ReadBookController(
      * 作废逐页流出状态：丢掉还没提交的部分页与"仍在排版"标记。已经整章提交的页保留——
      * 重排期间靠它们避免闪"加载中"。
      */
-    private fun clearStreamedReaderChapters(keepChapterIndex: Int? = null) {
-        val dropping = directReaderStreamedPages.filterKeys { it != keepChapterIndex }
+    private fun clearStreamedReaderChapters(keep: (Int) -> Boolean = { false }) {
+        val dropping = directReaderStreamedPages.filterKeys { !keep(it) }
         if (dropping.isNotEmpty()) {
             val partialIds = dropping.values.flatten().mapTo(mutableSetOf()) { it.id }
-            directReaderPages = directReaderPages.filterNot { it.id in partialIds }
+            replaceDirectReaderPages(directReaderPages.filterNot { it.id in partialIds })
         }
-        directReaderStreamedPages.keys.removeAll { it != keepChapterIndex }
-        directReaderStreamingChapters.removeAll { it != keepChapterIndex }
+        directReaderStreamedPages.keys.removeAll { !keep(it) }
+        directReaderStreamingChapters.removeAll { !keep(it) }
     }
 
     /**
@@ -1058,7 +1235,7 @@ class ReadBookController(
         // 上次切章位置、静读时长不计、邻章预取推迟。
         ReadBook.onComposeManualPageCommitted()
         if (BaseReadAloudService.isRun && ReadBook.onComposeManualPageTurn()) {
-            readAloudPosition = page.id.chapterIndex to chapterPosition
+            readAloudPosition = ReaderVisibleTextPosition(page.id.chapterIndex, chapterPosition)
         }
     }
 
@@ -1079,6 +1256,18 @@ class ReadBookController(
 
     override fun readerChapterInputChanged() {
         ReaderPerfTrace.marker("input.changed")
+        // 全文搜索定位必须在章节输入发布的这一刻消费：openChapter 的 success 回调会清掉
+        // pendingSearchNavigation，而下面的页面测量是 80ms 合并的，等到那时再读就只剩 null，
+        // 表现为"跳到目标章首、不高亮搜索词"。
+        // 排版任务跑在 IO 上，而定位要碰页面窗口/选区流，所以切回主线程（Main.immediate 在
+        // 主线程调用时同步执行，行为与同章命中的 effect 分支一致）。
+        activity.lifecycleScope.launch {
+            pendingSearchNavigation?.let { navigation ->
+                ReadBook.readerChapterInputWindow.current
+                    ?.takeIf { it.chapter.index == navigation.result.chapterIndex }
+                    ?.let { resolveSearchNavigation(navigation, it) }
+            }
+        }
         // Current/previous/next chapter inputs are published independently during opening.
         // Coalesce that short burst so an arriving adjacent chapter does not repeatedly cancel
         // the expensive current-chapter measurement before its first page can be committed.
@@ -1086,11 +1275,6 @@ class ReadBookController(
         readerChapterInputPublishJob = activity.lifecycleScope.launch {
             delay(80)
             ReaderPerfTrace.marker("input.coalesced")
-            pendingSearchNavigation?.let { navigation ->
-                ReadBook.readerChapterInputWindow.current
-                    ?.takeIf { it.chapter.index == navigation.result.chapterIndex }
-                    ?.let { resolveSearchNavigation(navigation, it) }
-            }
             publishReaderPageWindow()
         }
     }
@@ -1162,6 +1346,7 @@ class ReadBookController(
             inputWindow.previous,
             chapter,
             inputWindow.next,
+            inputWindow.nextPlus?.takeIf { it.chapter.index in ReadBook.readerChapterWindowRange },
         ).filterNotNull()
             .distinctBy { it.chapter.index }
             .sortedBy { it.chapter.index }
@@ -1186,7 +1371,7 @@ class ReadBookController(
             val index = candidate.chapter.index
             val previous = paginatedChapterIdentities[index]
             if (previous != null && previous != candidate.layoutIdentity()) {
-                directReaderPages = directReaderPages.filterNot { it.id.chapterIndex == index }
+                replaceDirectReaderPages(directReaderPages.filterNot { it.id.chapterIndex == index })
                 directReaderPageContexts.clear()
                 paginatedChapterIdentities.remove(index)
                 readerChapterPaginationJobs.remove(index)?.job?.cancel()
@@ -1195,6 +1380,7 @@ class ReadBookController(
         }
         val paginationEnvironmentKey = buildString {
             append('|').append(width).append('x').append(height)
+            append('|').append(resolvedPaginationStyle.density)
             append('|').append(contentPadding.left).append(',').append(contentPadding.top)
             append(',').append(contentPadding.right).append(',').append(contentPadding.bottom)
             append('|').append(resolvedPaginationStyle.columnCount(width, height))
@@ -1226,6 +1412,9 @@ class ReadBookController(
             append('|').append(resolvedPaginationStyle.titleBottomSpacingPx)
             append('|').append(resolvedPaginationStyle.paragraphSpacing)
             append('|').append(ReadBookConfig.durConfig.highlightRules.hashCode())
+            // 高亮规则的深浅两套颜色也是排版输入：日夜切换后正文色可能一个字都没变
+            // （用户把两套文字色调成一样），只差这一位才能让旧页作废、按新那套颜色重排。
+            append('|').append(highlightColorMode())
         }
         val key = "$chapterLayoutIdentity,$paginationEnvironmentKey"
         if (directReaderLayoutKey == key && directReaderPages.isNotEmpty()) {
@@ -1236,30 +1425,36 @@ class ReadBookController(
             // 阅读位置跳回书首；此时不发布窗口，交给相邻章预排与后续批次补页
             // （排版失败时 updateReaderPaginationError 会给出重试入口）。
             ReaderPageNavigator
-                .locateOrNull(directReaderPages, chapter.chapter.index, ReadBook.durChapterPos)
+                .locateReadyPage(
+                    directReaderPages, chapter.chapter.index, ReadBook.durChapterPos,
+                    chapterStreaming = chapter.chapter.index in directReaderStreamingChapters,
+                )
                 ?.let { index ->
                     directReaderPageIndex = index
                     publishDirectReaderWindow(index)
                 }
+            // clearTextChapter（如朗读定位触发的同章 upContent）可能只清快照而 layout
+            // key 未变：快速路径同样要按现存页表补发窗口快照，否则朗读等待的快照永远缺失。
+            if (ReadBook.readerPagination(chapter.chapter.index) == null) {
+                publishWindowReaderPaginationSnapshots(ReadBook.readerPaginationGeneration)
+            }
             scheduleAdjacentReaderChapterPagination(
                 chapters, chapter, width, height, contentPadding, resolvedPaginationStyle
             )
             return true
         }
-        // A neighboring chapter may already have a complete page set from the preceding
-        // window. Publish it immediately while the new three-chapter batch is shaped; the
-        // View reader keeps that warm page visible instead of flashing a loading surface on a
-        // normal cached chapter turn. A later batch still replaces it if its identity changed.
+        // 邻章可能已经带着一整套页从上一个窗口过来：立刻发布它，不等本次三章批次成形。
+        // 旧 View 在命中的普通换章上保持暖页可见，而不是闪一次加载面；后续批次若发现
+        // 章节身份变了，仍会替换这一窗。
         directReaderPages
             .takeIf { pages -> pages.any { it.id.chapterIndex == chapter.chapter.index && !it.isPlaceholder } }
             ?.let { pages ->
-                publishDirectReaderWindow(
-                    ReaderPageNavigator.locate(
-                        pages,
-                        chapter.chapter.index,
-                        ReadBook.durChapterPos,
-                    )
-                )
+                ReaderPageNavigator.locateReadyPage(
+                    pages,
+                    chapter.chapter.index,
+                    ReadBook.durChapterPos,
+                    chapterStreaming = chapter.chapter.index in directReaderStreamingChapters,
+                )?.let(::publishDirectReaderWindow)
             }
         if (directReaderLayoutKey != key) {
             val environmentChanged = directReaderPaginationEnvironmentKey != null &&
@@ -1282,19 +1477,22 @@ class ReadBookController(
                 directReaderPageContexts.clear()
                 paginatedChapterIdentities.clear()
             }
-            // 换章接力：新当前章若在旧 key 下已经排出过部分页（上一轮邻章预排的产物），保留它们。
+            // 换章接力：新当前章若已经排出过部分页（此前作为邻章预排的产物），保留它们。
             // 切章后画布继续显示"已排好的几页 + 尾部加载中"，而不是先把它们摘掉退化成占位页、
             // 再等新批次从头排完才重新出现。旧 View 就是增量语义：`TextChapterLayout
             // .onPageCompleted` 把成型的页 `textPages.add(...)`，`TextChapter.isLayoutRunning`
             // 只区分"还在排"与"排废了"，前者继续用已排出的页。
-            clearStreamedReaderChapters(
-                keepChapterIndex = ReaderPartialPagePolicy.retainedStreamedChapter(
-                    chapterIndex = chapter.chapter.index,
-                    environmentChanged = environmentChanged,
-                    streamedChapters = directReaderStreamedPages.keys,
-                )
+            val retainedCurrentChapter = ReaderPartialPagePolicy.retainedStreamedChapter(
+                chapterIndex = chapter.chapter.index,
+                environmentChanged = environmentChanged,
+                streamedChapters = directReaderStreamedPages.keys,
             )
-            // 换章不重启窗口内的章：新当前章往往正是上一轮作为邻章启动的那个任务，
+            val retainedLookahead = if (!environmentChanged && ReadBook.readerForwardChapterCount == 2) {
+                (chapter.chapter.index + 1)..(chapter.chapter.index + 2)
+            } else IntRange.EMPTY
+            // 保留滚动预排已成型的页，避免邻章升入可见窗口时又退回占位。
+            clearStreamedReaderChapters { it == retainedCurrentChapter || it in retainedLookahead }
+            // 换章不重启窗口内的章：新当前章往往正是此前作为邻章启动的那个任务，
             // 旧 View 的 `ReadBook.loadContent` 同样不会因为当前章切换而取消它。
             ensureReaderChapterPagination(
                 paginationGeneration = paginationGeneration,
@@ -1310,14 +1508,14 @@ class ReadBookController(
     }
 
     /**
-     * 保证窗口（`durChapterIndex ± 1`）里的章各自有一个分页任务。
+     * 保证正文输入窗口里的章各自有一个分页任务。
      *
      * 与旧 View 对齐：`ReadBook.loadContent` 只对窗口外的章 `cancelLayout()`，同一章的任务不会
-     * 因为"当前章换成了别人"而重启。于是从章 N 翻到 N+1 时，N+1 上一轮作为邻章排好的页直接
+     * 因为"当前章换成了别人"而重启。于是从章 N 翻到 N+1 时，N+1 作为邻章时排好的页直接
      * 接上；往回翻时 N 的任务也还在，不必重排。
      *
      * 当前章优先：当前章还没有页时就先跑它，等它落地再由 [publishReaderPageWindow] 补邻章
-     * （沿用原来的两阶段策略，避免三章同时开跑把首屏排版挤慢）。
+     * （两阶段策略，避免三章同时开跑把首屏排版挤慢）。
      */
     private fun ensureReaderChapterPagination(
         paginationGeneration: Long,
@@ -1330,28 +1528,34 @@ class ReadBookController(
     ) {
         recycleReaderChapterPaginationJobs()
         val currentIndex = current.chapter.index
-        // 该章已经有任务在跑（很可能正是上一轮作为邻章启动的那个）：不打断，等它收尾。
-        // 内容换了一份时身份不同，会落到下面按新内容重排。
-        if (isReaderChapterPaginationRunning(current)) return
+        // 换章路径会先 clearReaderPagination() 清空快照表，而渲染层 directReaderPages
+        // 多半原样保留（普通翻页复用此前预排的整章页）。窗口内各章都有现成页时调度不再
+        // 启动任何分页任务，也就没有批次提交去重新发布快照，朗读服务按章号取快照会是
+        // null。所以调度前按现存页表补发一次窗口快照。
+        if (ReadBook.readerPagination(currentIndex) == null) {
+            publishWindowReaderPaginationSnapshots(paginationGeneration)
+        }
         val hasShapedPages = directReaderPages.any {
             it.id.chapterIndex == currentIndex && !it.isPlaceholder
         }
         // 页表里还挂着"排了一半"的残留（任务已被取消、部分页却没清干净）时同样要重排，
         // 否则这一章会停在半成品上、尾部一直挂着"加载中"。
         val stalledPartialPages = currentIndex in directReaderStreamingChapters
-        if (!hasShapedPages || stalledPartialPages) {
+        // Current chapter first: defer adjacent prefetch until its batch lands, avoiding
+        // 3-chapter concurrent pagination. The batch commit republishes the window,
+        // which schedules the missing neighbors.
+        if (!isReaderChapterPaginationRunning(current) && (!hasShapedPages || stalledPartialPages)) {
             startReaderChapterPagination(
                 paginationGeneration, current, width, height, padding, style,
             )
             return
         }
-        // 当前章已经有整批页（例如刚翻回来）：直接补窗口里的邻章。
         scheduleAdjacentReaderChapterPagination(chapters, current, width, height, padding, style)
     }
 
     /** 回收已经离开窗口的章任务：对照旧 `loadContent` 的 `else -> textChapter.cancelLayout()`。 */
     private fun recycleReaderChapterPaginationJobs() {
-        val visible = ReadBook.durChapterIndex.let { it - 1..it + 1 }
+        val visible = ReadBook.readerChapterWindowRange
         readerChapterPaginationJobs.keys
             .filter { it !in visible }
             .forEach { index ->
@@ -1360,14 +1564,59 @@ class ReadBookController(
                 // （旧 View 对被顶出窗口的章同样先 `cancelLayout()`）。
                 clearStreamedReaderChapter(index)
             }
+        // Bound retained layouts as reading advances.
+        // Keep the displayed chapter during a loading handoff even if the session moved ahead.
+        val displayedChapter =
+            directReaderPageIndex?.let { directReaderPages.getOrNull(it)?.id?.chapterIndex }
+        replaceDirectReaderPages(
+            ReaderPageNavigator.retainChapterWindow(
+                directReaderPages, ReadBook.durChapterIndex, displayedChapter,
+                forwardChapterCount = ReadBook.readerForwardChapterCount,
+            )
+        )
+        paginatedChapterIdentities.keys.retainAll(visible.toSet())
+        directReaderChapterPageCounts =
+            directReaderPages.groupingBy { it.id.chapterIndex }.eachCount()
+        directReaderPageContexts.clear()
     }
 
     /** 撤掉某一章"已流出但整章还没提交"的部分页与流出标记。 */
     private fun clearStreamedReaderChapter(chapterIndex: Int) {
+        directReaderStreamingChapters.remove(chapterIndex)
         val dropping = directReaderStreamedPages.remove(chapterIndex) ?: return
         val partialIds = dropping.mapTo(mutableSetOf()) { it.id }
-        directReaderPages = directReaderPages.filterNot { it.id in partialIds }
-        directReaderStreamingChapters.remove(chapterIndex)
+        replaceDirectReaderPages(directReaderPages.filterNot { it.id in partialIds })
+    }
+
+    private fun replaceDirectReaderPages(pages: List<ReaderPage>) {
+        val currentId = directReaderPageIndex?.let { directReaderPages.getOrNull(it)?.id }
+        directReaderPages = pages
+        directReaderPageIndex = ReaderPageNavigator.rebasePageIndex(pages, currentId)
+    }
+
+    // Linear merge of two (chapterIndex, pageIndex)-sorted lists. Same result as
+    // filterNot().plus().sortedWith(), without extra copies or a sort.
+    private fun mergeStreamedReaderPages(
+        current: List<ReaderPage>,
+        streamed: List<ReaderPage>,
+        chapterIndex: Int,
+    ): List<ReaderPage> {
+        val merged = ArrayList<ReaderPage>(current.size + streamed.size)
+        var j = 0
+        for (page in current) {
+            if (page.id.chapterIndex == chapterIndex) continue
+            while (j < streamed.size && compareReaderPageId(streamed[j], page) < 0) {
+                merged += streamed[j++]
+            }
+            merged += page
+        }
+        while (j < streamed.size) merged += streamed[j++]
+        return merged
+    }
+
+    private fun compareReaderPageId(a: ReaderPage, b: ReaderPage): Int {
+        val chapterDiff = a.id.chapterIndex - b.id.chapterIndex
+        return if (chapterDiff != 0) chapterDiff else a.id.pageIndex - b.id.pageIndex
     }
 
     /**
@@ -1393,6 +1642,7 @@ class ReadBookController(
         bookUrl = book.bookUrl,
         bookOrigin = book.origin,
         bookSourceHash = bookSourceHash,
+        castRenderHash = castRenderHash,
     )
 
     /**
@@ -1409,12 +1659,16 @@ class ReadBookController(
         padding: ReaderPadding,
         style: ReaderAndroidPaginationStyle,
     ) {
-        val visible = ReadBook.durChapterIndex.let { it - 1..it + 1 }
+        val visible = ReadBook.readerChapterWindowRange
+        val nextChapter = current.chapter.index + 1
         val missing = chapters.filter { candidate ->
             val index = candidate.chapter.index
             index != current.chapter.index &&
                     index in visible &&
-                    directReaderPages.none { it.id.chapterIndex == index && !it.isPlaceholder } &&
+                    (index <= nextChapter || (nextChapter !in directReaderStreamingChapters &&
+                            directReaderPages.any { it.id.chapterIndex == nextChapter && !it.isPlaceholder })) &&
+                    (directReaderPages.none { it.id.chapterIndex == index && !it.isPlaceholder } ||
+                            index in directReaderStreamingChapters) &&
                     !isReaderChapterPaginationRunning(candidate)
         }
         if (missing.isEmpty()) return
@@ -1442,6 +1696,8 @@ class ReadBookController(
         val environmentKey = directReaderPaginationEnvironmentKey
         val streamGeneration = directReaderStreamGeneration
         val identity = candidate.layoutIdentity()
+        // 在主线程取一次模式再进 IO：任务跑到一半主题切了也不会半章白天色、半章夜间色。
+        val isNightTheme = highlightColorMode()
         readerChapterPaginationJobs.remove(chapterIndex)?.job?.cancel()
         // 旧任务作废：它流出一半的页可能是按旧正文/旧几何排的，必须先撤掉，否则新任务排出的
         // 同 id 页会被"已经存在"挡掉，页表里反而留下旧内容的那几页。
@@ -1452,6 +1708,7 @@ class ReadBookController(
         // 先登记、后启动：任务收尾要判断"表里的还是不是自己"，若先启动，快速跑完的任务会在
         // 主线程登记之前就把自己摘掉，随后又被登记回去，留下一个永不清理的残留条目。
         val job = activity.lifecycleScope.launch(IO, start = CoroutineStart.LAZY) {
+            val paginationJob = coroutineContext[Job]!!
             ReaderPerfTrace.marker("pagination.job-start")
             val highlightRules = ReaderPerfTrace.suspendSection("pagination.highlight-rules") {
                 HighlightRuleRepository().loadEnabled(ReadBookConfig.durConfig.name)
@@ -1477,6 +1734,11 @@ class ReadBookController(
                         contentPaddingBottomPx = padding.bottom,
                         paginationStyle = style,
                         highlightRules = highlightRules,
+                        isNightTheme = isNightTheme,
+                        castOptions = io.legado.app.help.readaloud.cast.CastRenderOptions.load(
+                            candidate.book.bookUrl,
+                            chapterIndex,
+                        ),
                         onPage = { page ->
                             // 归因用：只标记本章第一页。三个 marker 把"第一页成形 → 主线程接管
                             // → 发布到窗口"切开，用于分析端到端可读页时间的构成。
@@ -1496,7 +1758,7 @@ class ReadBookController(
                                 ReaderPerfTrace.marker("pagination.target-page")
                             }
                             onReaderPageStreamed(
-                                streamGeneration, chapterIndex, page, firstPage,
+                                streamGeneration, paginationJob, chapterIndex, page, firstPage,
                             )
                         },
                     )
@@ -1508,6 +1770,9 @@ class ReadBookController(
                 withTimeoutOrNull(900L) { readerEntranceSettled.first { it } }
             }
             withContext(Main) {
+                // Stream callbacks are queued independently on Main. A same-chapter restart
+                // must reject both queued pages and the old batch, even with unchanged geometry.
+                if (readerChapterPaginationJobs[chapterIndex]?.job !== paginationJob) return@withContext
                 applyDirectReaderPaginationBatch(
                     environmentKey = environmentKey,
                     chapter = candidate,
@@ -1517,15 +1782,53 @@ class ReadBookController(
                     ),
                     paginationGeneration = paginationGeneration,
                 )
-                if (readerChapterPaginationJobs[chapterIndex]?.job === coroutineContext[Job]) {
+                if (readerChapterPaginationJobs[chapterIndex]?.job === paginationJob) {
                     readerChapterPaginationJobs.remove(chapterIndex)
                 }
-                publishReaderPageWindow()
+                // Only a completed layout can advance the prefetch pipeline. Republishing
+                // a failed/empty batch here would immediately schedule the same missing chapter.
+                if (result is LegacyReaderChapterPaginationResult.Success && result.pages.isNotEmpty()) {
+                    publishReaderPageWindow()
+                }
             }
         }
         readerChapterPaginationJobs[chapterIndex] = ReaderChapterPaginationTask(identity, job)
         ReaderPerfTrace.marker("pagination.scheduled")
         job.start()
+    }
+
+    /**
+     * 按现存页表发布窗口（durChapterIndex±1）的分页快照。
+     *
+     * 快照表被 clearReaderPagination() 清空后，若窗口内各章都已有整批页，渲染层不会再启动
+     * 任何分页任务，也没有批次提交来重新发布快照，朗读服务按章号取快照会是 null。
+     * 本方法与批次提交时的发布规则完全一致，可安全重复调用
+     * （publishReaderPagination 按章合并覆盖）。
+     */
+    private fun publishWindowReaderPaginationSnapshots(paginationGeneration: Long) {
+        val snapshotRange = ReadBook.durChapterIndex.let { it - 1..it + 1 }
+        ReadBook.publishReaderPagination(
+            directReaderPages.groupBy { it.id.chapterIndex }.mapNotNull { (index, pages) ->
+                // 与旧 `chapters` 窗口等价：只有窗口内的章才值得发快照。
+                if (index !in snapshotRange) return@mapNotNull null
+                // 排了一半的流出章不能当整章快照发布：pageStarts/contentEnd 是半成品，
+                // 朗读会提前截断，等各自的提交批次覆盖。
+                if (index in directReaderStreamingChapters) return@mapNotNull null
+                // 占位页不是分页结果：把它当成该章的分页快照会以 pageCount=1 污染整书页数
+                // 估算（wholeBookPageCoordinator.correctChapter 拿 realPageCount 校正）。
+                if (pages.all { it.isPlaceholder }) return@mapNotNull null
+                val contentEnd = ReaderPageNavigator.pageContext(
+                    pages,
+                    pages.lastIndex,
+                )?.endPosition ?: return@mapNotNull null
+                ReaderChapterPaginationSnapshot(
+                    chapterIndex = index,
+                    pageStarts = pages.map(ReaderPageNavigator::pageStart),
+                    contentEnd = contentEnd,
+                    generation = paginationGeneration,
+                )
+            }
+        )
     }
 
     private fun applyDirectReaderPaginationBatch(
@@ -1540,18 +1843,22 @@ class ReadBookController(
             if (directReaderPaginationEnvironmentKey != environmentKey) return@section
             val chapterIndex = chapter.chapter.index
             // 该章已经离开窗口（连续翻页越过了它）：与旧 View 窗口外的 `cancelLayout()` 一致地丢弃。
-            if (chapterIndex !in ReadBook.durChapterIndex - 1..ReadBook.durChapterIndex + 1) {
+            if (chapterIndex !in ReadBook.readerChapterWindowRange) {
                 return@section
             }
             batch.unsupportedChapters.forEach { (index, reason) ->
                 AppLog.putDebug("Compose reader pagination unsupported: chapter=$index reason=$reason")
             }
-            updateReaderPaginationError(batch.failureReasonFor(chapterIndex))
+            // 邻章只是后台预排：它的失败不能盖住仍可阅读的当前章。
+            // 真正切到该章后会按当前章重新调度，届时再显示重试入口。
+            if (chapterIndex == ReadBook.durChapterIndex) {
+                updateReaderPaginationError(batch.failureReasonFor(chapterIndex))
+            }
             val previousPageId = directReaderPageIndex
                 ?.let { directReaderPages.getOrNull(it)?.id }
             val previousPages = directReaderPages.associateBy { it.id }
             // 每个任务只负责自己那一章：其它章的页原样保留。旧 View 各章的 `TextChapter.textPages`
-            // 也是各自独立累积的，一章重排不会牵动别章的页，因此这里不再需要"整窗重建"分支。
+            // 也是各自独立累积的，一章重排不会牵动别章的页，因此这里不需要"整窗重建"分支。
             val replacementChapterIndexes = batch.pages.mapTo(mutableSetOf()) { it.id.chapterIndex }
             val retainedPages =
                 directReaderPages.filterNot { it.id.chapterIndex in replacementChapterIndexes }
@@ -1580,36 +1887,21 @@ class ReadBookController(
                 chapterPosition = ReadBook.durChapterPos,
                 previousPageId = previousPageId,
             )
-            val snapshotRange = ReadBook.durChapterIndex.let { it - 1..it + 1 }
-            ReadBook.publishReaderPagination(
-                directReaderPages.groupBy { it.id.chapterIndex }.mapNotNull { (index, pages) ->
-                    // 与旧 `chapters` 窗口等价：只有窗口内的章才值得发快照。
-                    if (index !in snapshotRange) return@mapNotNull null
-                    // 占位页不是分页结果：把它当成该章的分页快照会以 pageCount=1 污染整书页数
-                    // 估算（wholeBookPageCoordinator.correctChapter 拿 realPageCount 校正）。
-                    // 邻章正文已缓存但还没排版时也会预置占位页，必须显式排除。
-                    if (pages.all { it.isPlaceholder }) return@mapNotNull null
-                    val contentEnd = ReaderPageNavigator.pageContext(
-                        pages,
-                        pages.lastIndex,
-                    )?.endPosition ?: return@mapNotNull null
-                    ReaderChapterPaginationSnapshot(
-                        chapterIndex = index,
-                        pageStarts = pages.map(ReaderPageNavigator::pageStart),
-                        contentEnd = contentEnd,
-                        generation = paginationGeneration,
-                    )
-                }
-            )
+            publishWindowReaderPaginationSnapshots(paginationGeneration)
             directReaderPageIndex?.let(::publishDirectReaderWindow)
         }
     }
 
     fun onAppThemeChanged(isDarkTheme: Boolean) {
+        val currentReadTheme = ReadStyleResolver.currentMode(isDarkTheme)
         if (
             appliedDarkTheme == isDarkTheme &&
-            ReadSessionState.isDarkThemeOverride == isDarkTheme
-        ) return
+            ReadSessionState.isDarkThemeOverride == isDarkTheme &&
+            appliedReadTheme == currentReadTheme
+        ) {
+            scheduleThemeRefresh()
+            return
+        }
         val startedAt = System.nanoTime()
         val previous = ReadSessionState.isDarkThemeOverride
         // ToggleDayNight installs the target override before DataStore publishes the app
@@ -1617,13 +1909,14 @@ class ReadBookController(
         // colors. Restore the last applied mode briefly to obtain the source colors for
         // any already-rendered pages, then apply the target mode atomically.
         val sourceMode = appliedDarkTheme ?: previous
-        val modeChanged = appliedDarkTheme != null && appliedDarkTheme != isDarkTheme
+        val modeChanged = appliedReadTheme != null && appliedReadTheme != currentReadTheme
         if (sourceMode != null) ReadSessionState.isDarkThemeOverride = sourceMode
         val oldTextColor = ReadBookConfig.textColor
         val oldTitleColor = ReadBookConfig.resolvedTitleColor.takeIf { it != 0 } ?: oldTextColor
         val oldShadowColor = ReadBookConfig.textShadowColor
         val oldPageUnderlineColor = ReadBookConfig.underlineColor
         appliedDarkTheme = isDarkTheme
+        appliedReadTheme = currentReadTheme
         ReadSessionState.isDarkThemeOverride = isDarkTheme
         val newTextColor = ReadBookConfig.textColor
         val newTitleColor = ReadBookConfig.resolvedTitleColor.takeIf { it != 0 } ?: newTextColor
@@ -1657,7 +1950,9 @@ class ReadBookController(
         // java.getThemeConfig() 产出与主题相关的图片），而不是因为清了解码缓存。
         // Compose 不重建 Activity，这里走与样式方案切换相同的路径：
         // 重下当前窗口图片 → 替换位图 → loadContent(false) 重新处理正文并重排。
-        if (modeChanged) refreshInlineImagesThenReload()
+        if (!scheduleThemeRefresh(forceImages = modeChanged) && modeChanged) {
+            refreshInlineImagesThenReload()
+        }
         upSystemUiVisibility()
         LogUtils.d(
             "ReadBookTheme",
@@ -1668,10 +1963,15 @@ class ReadBookController(
 
     fun clearAppThemeOverride() {
         appliedDarkTheme = null
+        appliedReadTheme = null
         ReadSessionState.isDarkThemeOverride = null
     }
 
     fun onRouteInitialized() {
+        // 开书完成后由当前会话驱动正文，换源不再受初始路由 URL 限制。
+        // 用本路由的完成回调，避免上一会话的 contentLoadFinish 提前解除首帧隔离。
+        routeInitialized = true
+        publishReaderPageWindow()
         applyReadBrightness()
         upScreenTimeOut()
     }
@@ -1685,6 +1985,7 @@ class ReadBookController(
         registerTimeBatteryReceiver()
         networkChangedListener.onNetworkChanged = viewModel::onNetworkChanged
         networkChangedListener.register()
+        readerSessionViewModel.requestRedraw()
     }
 
     /** Release listeners even if the route's effect collector has already stopped. */
@@ -1792,34 +2093,12 @@ class ReadBookController(
     fun oldClickImg(src: String): Boolean {
         val urlMatch = paramPattern.find(src)
         if (urlMatch != null) {
-            val urlOptionStr = src.substring(urlMatch.range.last + 1)
-            val urlOptionMap = GSON.fromJsonObject<Map<String, String>>(urlOptionStr).getOrNull()
-            val click = urlOptionMap?.get("click")
+            val click = LegacyReaderImageOptionsResolver.resolve(src, htmlParagraph = false)?.action
             if (click != null) {
-                activity.lifecycleScope.launch(IO) {
-                    try {
-                        val source = ReadBook.bookSource ?: return@launch
-                        val java = SourceLoginJsExtensions(activity, source, BookType.text)
-                        val book = ReadBook.book ?: return@launch
-                        val chapter = appDb.bookChapterDao.getChapter(
-                            book.bookUrl,
-                            ReadBook.durChapterIndex
-                        ) ?: throw Exception("no find chapter")
-                        runScriptWithContext {
-                            source.evalJS(click) {
-                                put("java", java)
-                                put("book", book)
-                                put("chapter", chapter)
-                                put("result", src)
-                            }
-                        }
-                    } catch (e: Throwable) {
-                        AppLog.put("执行图片链接click键值出错\n${e.localizedMessage}", e, true)
-                    }
-                }
+                clickImg(click, src)
                 return true
             }
-            val jsStr = urlOptionMap?.get("js") ?: return false
+            val jsStr = LegacyReaderImageOptionsResolver.legacyScript(src) ?: return false
             activity.lifecycleScope.launch(IO) {
                 try {
                     val source = ReadBook.bookSource ?: return@launch
@@ -1845,10 +2124,22 @@ class ReadBookController(
     }
 
     fun clickImg(click: String, src: String) {
+        if (LegacyReaderImageOptionsResolver.isParagraphRuleAction(click)) {
+            activity.toastOnUi(R.string.reader_paragraph_image_action_unsupported)
+            return
+        }
         activity.lifecycleScope.launch(IO) {
             try {
                 val source = ReadBook.bookSource ?: return@launch
-                val java = SourceLoginJsExtensions(activity, source, BookType.text)
+                val heightPercent = readSettingsGateway.currentSettings.paragraphCommentHeightPercent
+                val java = SourceLoginJsExtensions(
+                    activity, source, BookType.text,
+                    browserHeightPercent = if (heightPercent != 0 && ParagraphBubbleSource.isParagraphComment(src)) {
+                        heightPercent
+                    } else {
+                        0
+                    },
+                )
                 val book = ReadBook.book ?: return@launch
                 val chapter =
                     appDb.bookChapterDao.getChapter(book.bookUrl, ReadBook.durChapterIndex)
@@ -1961,8 +2252,45 @@ class ReadBookController(
                 viewModel.onIntent(ReadBookIntent.TextActionDict(selectedText))
                 return true
             }
+
+            R.id.menu_insert_bgm_before -> return openBgmSceneAtSelection(before = true)
+
+            R.id.menu_insert_bgm_after -> return openBgmSceneAtSelection(before = false)
         }
         return false
+    }
+
+    /**
+     * 手动分配背景音乐场景：以选区所在的段落为锚，打开与点击 ♪ 胶囊**同一个**场景弹层
+     * （[ReadBookSheet.BgmScene]）——挑池、写库、重载本章都由那条路做，这里只负责定位。
+     *
+     * 「前」= 胶囊插在这一段上面，场景从这一段起生效；「后」= 插到下一段上面，
+     * 也就是这一场景到下一段才切换。起点含义与朗读侧一致：
+     * 见 [io.legado.app.help.readaloud.playback.ReadAloudBgmPlayer] 的 `ordinalAt` 匹配。
+     *
+     * 段序号来自 [io.legado.app.help.readaloud.cast.BgmSceneStore.positionsToOrdinals]，
+     * 与胶囊渲染、AI 分配同一套计数（空白段不编号、标题不算段）。
+     */
+    private fun openBgmSceneAtSelection(before: Boolean): Boolean {
+        val selection = composeSelection
+        // 选区含标题时 bodyStart 会被压成 0，落不到正确的段上，直接判不可用
+        val bodyStart = selection?.bodyStart?.takeIf { !selection.includesTitle }
+        val positions = ReadBook.readerChapterInputWindow.current?.source
+            ?.let { BgmSceneStore.positionsToOrdinals(it) }
+            .orEmpty()
+        var ordinal = -1
+        if (bodyStart != null) {
+            positions.forEach { (position, value) ->
+                if (position <= bodyStart) ordinal = value
+            }
+        }
+        val target = ordinal + if (before) 0 else 1
+        if (target !in 0..(positions.lastOrNull()?.second ?: -1)) {
+            activity.toastOnUi(R.string.bgm_scene_insert_error)
+            return false
+        }
+        viewModel.onIntent(ReadBookIntent.ShowSheet(ReadBookSheet.BgmScene(target)))
+        return true
     }
 
     fun onMenuActionFinally() {
@@ -1988,7 +2316,26 @@ class ReadBookController(
             items.add(ActionMenuItem(R.id.menu_edit, activity.getString(R.string.edit)))
             items.add(ActionMenuItem(R.id.menu_ai_clean, activity.getString(R.string.ai_text_clean)))
             items.add(ActionMenuItem(R.id.menu_ai_rewrite, activity.getString(R.string.ai_text_rewrite)))
+            items.add(
+                ActionMenuItem(
+                    R.id.menu_extend_selection,
+                    activity.getString(R.string.extend_selection_to_next_page),
+                    showState = 1,
+                )
+            )
             items.add(ActionMenuItem(R.id.menu_search_content, activity.getString(R.string.search_content)))
+            items.add(
+                ActionMenuItem(
+                    R.id.menu_insert_bgm_before,
+                    activity.getString(R.string.insert_bgm_before),
+                )
+            )
+            items.add(
+                ActionMenuItem(
+                    R.id.menu_insert_bgm_after,
+                    activity.getString(R.string.insert_bgm_after),
+                )
+            )
 
             val thirdPartyItems = mutableListOf<ActionMenuItem>()
             runCatching {
@@ -2041,6 +2388,13 @@ class ReadBookController(
         }
     }
 
+    private fun List<ActionMenuItem>.forSelection(includesTitle: Boolean): List<ActionMenuItem> =
+        if (includesTitle) {
+            filterNot { it.id in setOf(R.id.menu_mark, R.id.menu_ai_clean, R.id.menu_ai_rewrite) }
+        } else {
+            this
+        }
+
     fun refreshActionMenuItems() {
         activity.lifecycleScope.launch {
             menuMutex.withLock {
@@ -2048,7 +2402,9 @@ class ReadBookController(
             }
             val menuItems = getActionMenuItems()
             _textMenuState.value?.let { currentState ->
-                _textMenuState.value = currentState.copy(items = menuItems)
+                _textMenuState.value = currentState.copy(
+                    items = menuItems.forSelection(composeSelection?.includesTitle == true)
+                )
             }
         }
     }
@@ -2061,11 +2417,20 @@ class ReadBookController(
                 showState = item.showState
             )
         }
-        viewModel.setTextSelectMenuConfig(GSON.toJson(configs))
-        refreshActionMenuItems()
+        val saveJob = viewModel.setTextSelectMenuConfig(GSON.toJson(configs))
+        activity.lifecycleScope.launch {
+            saveJob.join()
+            refreshActionMenuItems()
+        }
     }
 
     fun onTextMenuItemClick(item: ActionMenuItem) {
+        if (item.id == R.id.menu_extend_selection) {
+            if (_textMenuState.value != null) {
+                composeSelection?.let(_composeSelectionExtensions::tryEmit)
+            }
+            return
+        }
         if (item.intent != null) {
             runCatching {
                 item.intent.putExtra(Intent.EXTRA_PROCESS_TEXT, selectedText)
@@ -2102,7 +2467,7 @@ class ReadBookController(
         onMenuActionFinally()
     }
 
-    // ── ReadBook.ReaderRenderCallback（渲染子集，Track B2 从 ViewModel 下沉）──
+    // ── ReadBook.ReaderRenderCallback（渲染子集）──
     //
     // ReadBook 可在 IO 协程调用这些回调；统一经主线程 handler 发布 Compose 页面状态。
 
@@ -2131,11 +2496,11 @@ class ReadBookController(
         }
     }
 
-    // R2.3：pageChanged / contentLoadFinish / onLayoutPageCompleted 的 Effect 只有本类
+    // pageChanged / contentLoadFinish / onLayoutPageCompleted 的 Effect 只有本类
     // 自产自销（postRender → 本类 handleEffect），从不经过 ViewModel 的 _effects。
-    // 它们不属于 VM 的对外协议，故内联到渲染方法里，三个 Effect 类型随之从
-    // ReadBookEffect 删除。仍在 postRender 上的 UpContent/UpPageAnim/CancelSelect
-    // 有 VM/delegate 侧的生产者，必须留在 Effect 里。
+    // 它们不属于 VM 的对外协议，所以内联在渲染方法里、不在 ReadBookEffect 中。
+    // 仍在 postRender 上的 UpContent/UpPageAnim/CancelSelect 有 VM/delegate 侧的
+    // 生产者，必须留在 Effect 里。
 
     override fun pageChanged() {
         handler.post {
@@ -2190,6 +2555,7 @@ class ReadBookController(
                         contentPaddingBottomPx = viewport.contentPadding.bottom,
                     )
                 }
+                val themeRefreshScheduled = scheduleThemeRefresh(forceImages = refreshInlineImages)
                 effect.actions.forEach { action ->
                     when (action) {
                         ConfigUpdateAction.UpdateSystemUi -> upSystemUiVisibility()
@@ -2199,14 +2565,13 @@ class ReadBookController(
                         ConfigUpdateAction.UpdatePageSlopSquare,
                         ConfigUpdateAction.RefreshInlineImages -> Unit
 
-                        // 旧事件 5。带 RefreshInlineImages 的路径（样式方案/预设切换）由
-                        // refreshInlineImagesThenReload() 在图片替换完成后统一重载，避免两次重排。
+                        // 图片刷新路径在位图替换后统一重载。
                         ConfigUpdateAction.ReloadContent -> if (
-                            !refreshInlineImages && viewModel.isInitFinish
+                            !refreshInlineImages && !themeRefreshScheduled && viewModel.isInitFinish
                         ) {
                             ReadBook.loadContent(resetPageOffset = false)
                         }
-                        ConfigUpdateAction.RelayoutContent -> if (viewModel.isInitFinish) {
+                        ConfigUpdateAction.RelayoutContent -> if (!themeRefreshScheduled && viewModel.isInitFinish) {
                             layoutController.requestRelayout()
                         }
                         ConfigUpdateAction.UpdateContent -> Unit
@@ -2225,8 +2590,10 @@ class ReadBookController(
                         ConfigUpdateAction.UpdatePageAnim -> Unit
                     }
                 }
-                if (refreshInlineImages) refreshInlineImagesThenReload()
-                if (!refreshInlineImages && effect.actions.any(ConfigUpdateAction::invalidatesDirectReaderPages)) {
+                if (refreshInlineImages && !themeRefreshScheduled) refreshInlineImagesThenReload()
+                if (!refreshInlineImages && !themeRefreshScheduled &&
+                    effect.actions.any(ConfigUpdateAction::invalidatesDirectReaderPages)
+                ) {
                     rebuildDirectReaderPages()
                 }
             }
@@ -2238,7 +2605,10 @@ class ReadBookController(
                 if (effect.relativePosition == 0) viewModel.refreshSeekState()
             }
 
-            is ReadBookEffect.UpPageAnim -> publishReaderPageWindow()
+            is ReadBookEffect.UpPageAnim -> {
+                ReadBook.prefetchEpubScrollLookahead()
+                publishReaderPageWindow()
+            }
             is ReadBookEffect.UpTime, is ReadBookEffect.UpBattery -> {
                 // 时间/电量是烘进页眉页脚 decoration 的动态信息（`directReaderWindow` 里现建），
                 // 必须重发窗口才会刷新；页表还没落地（装载期整窗占位）时也要强制重建。
@@ -2278,9 +2648,9 @@ class ReadBookController(
                 activity.window.attributes = lp
             }
 
-            // ── Launcher-dependent effects — now handled by route layer ──
+            // ── 依赖 Launcher 的 Effect：由路由层处理，不在本类 ──
 
-            // ── DB query + bookmark effects — now handled by ViewModel ──
+            // ── 查库 + 书签的 Effect：由 ViewModel 处理，不在本类 ──
 
             // ── Phase 2: ViewRefs-only effects ──
             is ReadBookEffect.UpSeekBar -> { /* no-op: Compose menu reads from state */
@@ -2335,14 +2705,22 @@ class ReadBookController(
                     publishReaderPageWindow()
                 } else {
                     // 定位只对本次跳章有效；openChapter 成功仍未消费时放弃，
-                    // 避免挂起导航在用户之后主动进入同一章时劫持阅读位置
+                    // 避免挂起导航在用户之后主动进入同一章时劫持阅读位置。
+                    // 与老 View 实现一致，章节就绪后在这里兜底定位一次：即便本次章节输入
+                    // 早于 pendingSearchNavigation 发布（readerChapterInputChanged 已经错过），
+                    // 也能落在搜索词上。
                     ReadBook.openChapter(
                         result.chapterIndex,
                         // Search offsets may include a title prefix. The body offset is resolved
                         // after the cached chapter input has been published.
                         0,
                     ) {
-                        pendingSearchNavigation = null
+                        pendingSearchNavigation?.let { navigation ->
+                            pendingSearchNavigation = null
+                            ReadBook.readerChapterInputWindow.current
+                                ?.takeIf { it.chapter.index == navigation.result.chapterIndex }
+                                ?.let { resolveSearchNavigation(navigation, it) }
+                        }
                     }
                 }
             }
@@ -2368,7 +2746,7 @@ class ReadBookController(
             is ReadBookEffect.DownloadChapters -> {
                 ReadBook.book?.let { book ->
                     activity.lifecycleScope.launch {
-                        CacheBook.start(activity, book, effect.start, effect.end)
+                        CacheBook.start(activity, book, effect.indices)
                     }
                 }
             }
@@ -2398,13 +2776,17 @@ class ReadBookController(
             is ReadBookEffect.OpenReadStyleImagePicker,
             is ReadBookEffect.OpenReadStyleImagePickerForMode,
             is ReadBookEffect.OpenReadStyleImport,
+            is ReadBookEffect.OpenReadStyleImportAsNew,
             is ReadBookEffect.OpenReadStyleExport,
+            is ReadBookEffect.OpenReadStyleConfigsExport,
             is ReadBookEffect.OpenMenuCustomIconPicker,
             is ReadBookEffect.OpenTitleBarCustomIconPicker,
             is ReadBookEffect.OpenSystemTtsSettings,
             ReadBookEffect.OpenTtsEnginesAndVoices,
             ReadBookEffect.OpenTtsCache,
             is ReadBookEffect.OpenBookVoiceCasting,
+            is ReadBookEffect.OpenAiChat,
+            is ReadBookEffect.OpenReadAloudSubPage,
             is ReadBookEffect.OpenHighlightRuleImportPicker,
             is ReadBookEffect.OpenHighlightRuleExportPicker,
             is ReadBookEffect.TtsCacheCleared,
@@ -2421,13 +2803,16 @@ class ReadBookController(
         }
     }
 
-    fun updateReadAloudProgress(chapterStart: Int) {
-        if (!BaseReadAloudService.isPlay()) return
+    fun updateReadAloudProgress(progress: ReadAloudProgress) {
+        val current = ReadAloud.bookSession.state.value
+        if (ReadBook.book?.bookUrl != progress.bookUrl || !BaseReadAloudService.isPlay() ||
+            !progress.matches(current.book?.bookUrl, current.chapterIndex, current.generation)
+        ) return
+        val anchor = ReaderVisibleTextPosition(progress.chapterIndex, progress.chapterPosition)
         // 只更新朗读高亮锚点。可见页的移动由朗读服务驱动（moveToReadAloudPage →
         // moveToNextPage → upContent）与用户导航负责；这里若再按朗读位置 locate
         // 回迁可见页，进入阅读器时会把页面先拉回朗读所在的上一段（跨页段落的
         // locate 落在段落起始页），随后 curPageChanged 的跟随重启又跳回当前页。
-        val anchor = BaseReadAloudService.currentChapterIndex to chapterStart
         if (readAloudPosition == anchor) return
         readAloudPosition = anchor
         // 高亮在窗口发布时才计算绘制（directReaderWindow），锚点变化后必须重发布
@@ -2457,8 +2842,7 @@ class ReadBookController(
     private fun toggleReadAloud() {
         viewModel.onIntent(ReadBookIntent.StopAutoPage)
         when {
-            !BaseReadAloudService.isRun -> {
-                ReadAloud.upReadAloudClass()
+            !ReadBook.isCurrentBookReadAloud -> {
                 if (!readAloudFromComposeVisibleStart()) ReadBook.readAloud()
             }
 
@@ -2473,7 +2857,7 @@ class ReadBookController(
     }
 
     private fun toggleAutoPage() {
-        ReadAloud.stop(activity)
+        if (ReadBook.isCurrentBookReadAloud) ReadAloud.stop(activity)
         if (isAutoPage) {
             stopAutoPage()
         } else {
@@ -2621,7 +3005,10 @@ class ReadBookController(
      * 返回翻页后发布的页窗口（同步）；null 表示翻页被拒绝（边界/无内容）。
      * 滚动模式依赖这个同步返回在跨页帧内完成窗口替换与偏移折算，不走 StateFlow 往返。
      */
-    fun completeComposePageTurn(direction: PageDirection): ReaderPageWindow? {
+    fun completeComposePageTurn(
+        direction: PageDirection,
+        selectionTarget: ReaderPageId? = null,
+    ): ReaderPageWindow? {
         if (directReaderPages.isEmpty()) return null
         val currentIndex = directReaderPageIndex ?: 0
         val delta = when (direction) {
@@ -2632,6 +3019,12 @@ class ReadBookController(
         val navigation = ReaderPageNavigator.move(directReaderPages, currentIndex, delta)
         if (delta == 0) return null
         val fromChapterIndex = directReaderPages[currentIndex].id.chapterIndex
+        if (selectionTarget != null) {
+            val target = navigation.window.current
+            if (navigation.hitBoundary || target?.id != selectionTarget ||
+                target.isPlaceholder || selectionTarget.chapterIndex != fromChapterIndex
+            ) return null
+        }
         // 部分排版章节的护栏：本章还有没成型的页，窗口里的"下一页"其实已经是下一章，
         // 翻过去会跳过本章剩余内容（旧 `isLastIndexCurrent` 拒绝）；倒退进还没排完的
         // 上一章同理（旧 `moveToPrev` 的 `prevChapter.isCompleted == false`）。
@@ -2681,8 +3074,8 @@ class ReadBookController(
      * 翻页放行业务条件，对照旧 View `ReadView.hasNextChapter()` / `hasPrevChapter()`：
      * 只看书里业务上还有没有邻章，与邻章是否已完成 Canvas 排版无关。邻章未排版时
      * [completeComposePageTurn] 会走 [crossComposeChapterBoundary] 预置加载占位页
-     * 或直接启动该章排版；早期实现用 window.next != null 放行，导致这一窗口期
-     * 只能弹出"没有下一页"并且不会触发装载（表现为读完本章无法进入下一章）。
+     * 或直接启动该章排版。放行条件不能用 window.next != null：未落页的窗口期里它为 null，
+     * 会把装载挡掉，只剩"没有下一页"提示。
      */
     fun hasNextComposeChapter(): Boolean =
         ReadBook.durChapterIndex < ReadBook.simulatedChapterSize - 1
@@ -2762,10 +3155,9 @@ class ReadBookController(
                 viewModel.startBackupJob()
                 return window
             }
-        // ReadBook has promoted a cached adjacent chapter input, but its Canvas pages may still
-        // be shaping in the background. Start that pagination; the turn itself is carried by the
-        // “加载数据中…” placeholder page below, exactly like the View reader's page factory
-        // fallback（`TextPageFactory.nextPage/prevPage` 在邻章还没有页时给出兜底页）。
+        // ReadBook 已把缓存过的邻章输入提为当前，但它的 Canvas 页可能还在后台成形：启动该章
+        // 排版，本次翻页由下面的"加载数据中…"占位页承接（对照旧 View
+        // `TextPageFactory.nextPage/prevPage` 在邻章还没有页时给出兜底页）。
         if (ReadBook.readerChapterInputWindow.current?.chapter?.index == targetChapterIndex) {
             publishReaderPageWindow()
         }
@@ -2855,10 +3247,17 @@ class ReadBookController(
     ): ReaderPage? {
         val viewport = layoutController.viewport.value ?: return null
         val paginationStyle = LegacyReaderPaginationStyleFactory.create()
-        val contentTop = viewport.contentPadding.top.toFloat()
-        val contentBottom = (viewport.heightPx - viewport.contentPadding.bottom).toFloat()
-        if (contentBottom - contentTop <= 0f) return null
-        val contentWidth = viewport.contentWidthPx.toFloat()
+        // 旧 TextPage.format 与正文共用 ChapterProvider 的内容区。系统栏、阅读边距、
+        // 页眉页脚都要计入，避免当前页切到提示页时滚动视口突然变大。
+        val contentLeft = (viewport.contentPadding.left + paginationStyle.paddingLeftPx).toFloat()
+        val contentRight = (viewport.widthPx - viewport.contentPadding.right -
+                paginationStyle.paddingRightPx).toFloat()
+        val contentTop = viewport.contentPadding.top + paginationStyle.paddingTopPx +
+                LegacyReaderPageDecorationFactory.headerExtentPx()
+        val contentBottom = viewport.heightPx - viewport.contentPadding.bottom -
+                paginationStyle.paddingBottomPx - LegacyReaderPageDecorationFactory.footerExtentPx()
+        val contentWidth = contentRight - contentLeft
+        if (contentBottom <= contentTop || contentWidth < 1f) return null
         val lineHeight = paginationStyle.bodyTextHeightPx
         val layout = StaticLayout.Builder
             .obtain(
@@ -2866,7 +3265,7 @@ class ReadBookController(
                 0,
                 text.length,
                 paginationStyle.bodyPaint,
-                viewport.contentWidthPx.coerceAtLeast(1)
+                contentWidth.toInt()
             )
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(0f, 1f)
@@ -2877,7 +3276,7 @@ class ReadBookController(
         val elements = (0 until layout.lineCount).map { lineIndex ->
             val lineTop = blockTop + layout.getLineTop(lineIndex)
             val lineWidth = layout.getLineMax(lineIndex)
-            val x = viewport.contentPadding.left.toFloat() +
+            val x = contentLeft +
                     ((contentWidth - lineWidth) / 2f).coerceAtLeast(0f)
             ReaderElement.Text(
                 bounds = ReaderRect(x, lineTop, x + lineWidth, lineTop + lineHeight),
@@ -2901,8 +3300,8 @@ class ReadBookController(
             heightPx = viewport.heightPx,
             contentTopPx = contentTop,
             contentBottomPx = contentBottom,
-            contentLeftPx = viewport.contentPadding.left.toFloat(),
-            contentRightPx = (viewport.widthPx - viewport.contentPadding.right).toFloat(),
+            contentLeftPx = contentLeft,
+            contentRightPx = contentRight,
             elements = elements,
             revision = 1L,
             scrollExtentPx = contentBottom - contentTop,
@@ -2911,13 +3310,12 @@ class ReadBookController(
         // 旧 View 里消息页/占位页就是普通 TextPage（`TextPageFactory` 直接返回），
         // `PageView.setContent` 照常 `setProgress` → 页眉页脚、页码都在。这里同样给它们
         // 生成 decoration，否则画布只画 `page.decoration`（空）→ 这些页的 chrome 整体消失。
-        val dynamicState = viewModel.uiState.value
         return page.copy(
             decoration = LegacyReaderPageDecorationFactory.create(
                 page = page,
                 chapterPageCount = directReaderChapterPageCounts[page.id.chapterIndex] ?: 0,
-                time = dynamicState.time,
-                batteryPercent = dynamicState.battery,
+                time = viewModel.pageTime,
+                batteryPercent = viewModel.pageBatteryPercent,
                 hasBookmark = false,
                 contentPaddingLeftPx = viewport.contentPadding.left,
                 contentPaddingTopPx = viewport.contentPadding.top,
@@ -3061,6 +3459,16 @@ class ReadBookController(
 
 }
 
+internal fun isReaderOpeningSessionStale(
+    routeBookUrl: String?,
+    currentBookUrl: String?,
+    isRouteInitialized: Boolean,
+): Boolean {
+    if (isRouteInitialized) return false
+    val expected = routeBookUrl?.takeIf { it.isNotBlank() } ?: return false
+    return currentBookUrl != expected
+}
+
 private fun ConfigUpdateAction.invalidatesDirectReaderPages(): Boolean = when (this) {
     ConfigUpdateAction.UpdateStyle,
     ConfigUpdateAction.ReloadContent,
@@ -3094,7 +3502,7 @@ data class TextMenuState(
     val startBottomY: Int,
     val endX: Int,
     val endBottomY: Int,
-    val items: List<ActionMenuItem>
+    val items: List<ActionMenuItem>,
 )
 
 data class ActionMenuItem(
@@ -3124,7 +3532,10 @@ data class ActionMenuItem(
                 R.id.menu_edit -> "menu_edit"
                 R.id.menu_ai_clean -> "menu_ai_clean"
                 R.id.menu_ai_rewrite -> "menu_ai_rewrite"
+                R.id.menu_extend_selection -> "menu_extend_selection"
                 R.id.menu_search_content -> "menu_search_content"
+                R.id.menu_insert_bgm_before -> "menu_insert_bgm_before"
+                R.id.menu_insert_bgm_after -> "menu_insert_bgm_after"
                 else -> id.toString()
             }
         }

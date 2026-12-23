@@ -88,6 +88,9 @@ class ReadAloudPlayerViewModel(
             is ReadAloudPlayerIntent.SetSpeed -> viewModelScope.launch {
                 coordinator.setSpeed(intent.value)
             }
+            is ReadAloudPlayerIntent.SetTtsFollowSys -> viewModelScope.launch {
+                coordinator.setFollowSys(intent.value)
+            }
             is ReadAloudPlayerIntent.SetTimer -> viewModelScope.launch {
                 coordinator.setTimer(intent.minutes)
             }
@@ -102,6 +105,9 @@ class ReadAloudPlayerViewModel(
                 viewModelScope.launch {
                     coordinator.setFinishCurrentChapterAfterTimer(intent.value)
                 }
+            is ReadAloudPlayerIntent.SelectVoice -> viewModelScope.launch {
+                coordinator.selectVoice(intent.voiceId)
+            }
             is ReadAloudPlayerIntent.OpenSheet -> activeSheet.value = intent.sheet
             ReadAloudPlayerIntent.DismissSheet -> activeSheet.value = null
             is ReadAloudPlayerIntent.SeekTo -> coordinator.seekTo(
@@ -166,6 +172,15 @@ class ReadAloudPlayerViewModel(
 
                 ReadAloudConfigOption.UseMultiSpeaker ->
                     readAloudSettingsGateway.update { it.copy(useMultiSpeaker = selected) }
+
+                ReadAloudConfigOption.MultiRoleCast ->
+                    readAloudSettingsGateway.update { it.copy(multiRoleCast = selected) }
+
+                ReadAloudConfigOption.BgmAssign ->
+                    readAloudSettingsGateway.update { it.copy(bgmAssign = selected) }
+
+                ReadAloudConfigOption.ReadChapterTitle ->
+                    readAloudSettingsGateway.update { it.copy(readChapterTitle = selected) }
 
                 ReadAloudConfigOption.ContentSplit -> {
                     val (mode, symbols) = ReadAloudContentSplitSetting.decode(value)
@@ -276,11 +291,14 @@ class ReadAloudPlayerViewModel(
             isPaused = source.isPaused,
             readAloudRunning = BaseReadAloudService.isRun,
             speed = source.speed,
+            ttsFollowSys = source.ttsFollowSys,
+            maxPlaybackSpeed = source.maxPlaybackSpeed,
             timerMinutes = source.timerMinutes,
             timerMode = source.timerMode,
             timerChapters = source.timerChapters,
             finishCurrentChapterAfterTimer = source.finishCurrentChapterAfterTimer,
             bgMode = bgMode,
+            voices = source.voices,
             activeSheet = sheet,
         )
     }
@@ -314,6 +332,9 @@ private fun toReadAloudSettingsUiState(
     speechAnalysisMode = aloud.speechAnalysisMode,
     speechAnalysisReasoningLevel = aloud.speechAnalysisReasoningLevel,
     useMultiSpeaker = aloud.useMultiSpeaker,
+    multiRoleCast = aloud.multiRoleCast,
+    bgmAssign = aloud.bgmAssign,
+    readChapterTitle = aloud.readChapterTitle,
     readAloudContentSplitMode = aloud.contentSplitMode,
     readAloudContentSplitSymbols = aloud.contentSplitSymbols,
     preDownloadNum = read.preDownloadNum,

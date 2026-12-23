@@ -35,14 +35,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.SnackbarHost
@@ -67,6 +71,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.onSizeChanged
 import android.content.ClipData
@@ -81,7 +86,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
 import io.legado.app.domain.model.AiMessageRole
 import io.legado.app.domain.model.AiReasoningLevel
-import io.legado.app.ui.ai.AiReasoningModeButton
+import io.legado.app.ui.ai.AiReasoningLevelButton
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.widget.components.AppScaffold
 import io.legado.app.ui.widget.components.AppTextField
@@ -103,10 +108,14 @@ import java.util.concurrent.TimeUnit
 
 @Composable
 fun AiChatRouteScreen(
+    readingContext: AiReadingContext? = null,
     onBackClick: () -> Unit,
     onOpenBookInfo: (AiChatBookResultUi) -> Unit,
     viewModel: AiChatViewModel = koinViewModel()
 ) {
+    LaunchedEffect(readingContext) {
+        viewModel.onIntent(AiChatIntent.SetReadingContext(readingContext))
+    }
     AiChatScreen(
         state = viewModel.uiState.collectAsStateWithLifecycle().value,
         effects = viewModel.effects,
@@ -463,6 +472,12 @@ fun AiChatScreen(
                                     onReject = {
                                         onIntent(AiChatIntent.RejectPendingTool)
                                     }
+                                )
+                            }
+                            state.readingContext?.let { ctx ->
+                                ReadingContextBar(
+                                    context = ctx,
+                                    onClear = { onIntent(AiChatIntent.SetReadingContext(null)) }
                                 )
                             }
                             ChatInputBar(
@@ -835,6 +850,74 @@ private fun ChatMessageItem(
 }
 
 @Composable
+private fun ReadingContextBar(
+    context: AiReadingContext,
+    onClear: () -> Unit
+) {
+    val isKeyboardVisible =
+        WindowInsets.ime.asPaddingValues().calculateBottomPadding() > 0.dp
+    val horizontalPadding by animateDpAsState(
+        targetValue = if (isKeyboardVisible) 16.dp else 46.dp,
+        animationSpec = tween(durationMillis = 250),
+        label = "AiChatContextHorizontalPadding"
+    )
+    val label = remember(context) {
+        buildString {
+            append(context.bookName)
+            if (context.chapterTitle.isNotBlank()) {
+                append(" · ")
+                append(context.chapterTitle)
+            }
+        }
+    }
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = horizontalPadding,
+                end = horizontalPadding,
+                bottom = 6.dp
+            ),
+        shape = RoundedCornerShape(16.dp),
+        color = LegadoTheme.colorScheme.secondaryContainer.copy(alpha = 0.85f)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.MenuBook,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = LegadoTheme.colorScheme.onSecondaryContainer
+            )
+            AppText(
+                text = label,
+                style = LegadoTheme.typography.labelMedium,
+                color = LegadoTheme.colorScheme.onSecondaryContainer,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = onClear,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = stringResource(R.string.cancel),
+                    modifier = Modifier.size(14.dp),
+                    tint = LegadoTheme.colorScheme.onSecondaryContainer
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun ChatInputBar(
     value: String,
     isSending: Boolean,
@@ -877,7 +960,7 @@ private fun ChatInputBar(
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             // Thinking mode button
-            AiReasoningModeButton(
+            AiReasoningLevelButton(
                 level = reasoningLevel,
                 enabled = !isSending,
                 onLevelChange = onUpdateReasoningLevel,
@@ -894,6 +977,7 @@ private fun ChatInputBar(
                 textStyle = LegadoTheme.typography.bodyMedium.copy(
                     color = LegadoTheme.colorScheme.onSurface
                 ),
+                cursorBrush = SolidColor(LegadoTheme.colorScheme.primary),
                 decorationBox = { innerTextField ->
                     Box(
                         modifier = Modifier

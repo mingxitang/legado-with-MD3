@@ -76,6 +76,7 @@ class ReadConfigUpdateDelegate(
             is ConfigUpdate.TitleLineSpacingExtra,
             is ConfigUpdate.TitleLineSpacingSub,
             is ConfigUpdate.TitleSize,
+            is ConfigUpdate.TitleSizeRelative,
             is ConfigUpdate.TitleTopSpacing,
             is ConfigUpdate.TitleBottomSpacing,
             is ConfigUpdate.TitleColor,
@@ -655,6 +656,47 @@ class ReadConfigUpdateDelegate(
                     )
                 }
             }
+            is ConfigUpdate.BookmarkBadgePosition -> {
+                scope.launch {
+                    readSettingsRepository.update { it.copy(bookmarkBadgePosition = update.value) }
+                    // 等写入落地再发 UpdateStyle，否则重建页面时读到的还是旧锚点
+                    readSettingsRepository.preferences.first {
+                        it.bookmarkBadgePosition == update.value
+                    }
+                    host.emitEffect(
+                        ReadBookEffect.UpdateReaderConfig(setOf(ConfigUpdateAction.UpdateStyle))
+                    )
+                }
+            }
+            is ConfigUpdate.BookmarkBadgeOffsetX -> {
+                scope.launch {
+                    readSettingsRepository.update { it.copy(bookmarkBadgeOffsetX = update.value) }
+                    readSettingsRepository.preferences.first {
+                        it.bookmarkBadgeOffsetX == update.value
+                    }
+                    host.emitEffect(
+                        ReadBookEffect.UpdateReaderConfig(setOf(ConfigUpdateAction.UpdateStyle))
+                    )
+                }
+            }
+            is ConfigUpdate.BookmarkBadgeOffsetY -> {
+                scope.launch {
+                    readSettingsRepository.update { it.copy(bookmarkBadgeOffsetY = update.value) }
+                    readSettingsRepository.preferences.first {
+                        it.bookmarkBadgeOffsetY == update.value
+                    }
+                    host.emitEffect(
+                        ReadBookEffect.UpdateReaderConfig(setOf(ConfigUpdateAction.UpdateStyle))
+                    )
+                }
+            }
+            is ConfigUpdate.ParagraphCommentHeight -> {
+                scope.launch {
+                    readSettingsRepository.update { it.copy(paragraphCommentHeightPercent = update.percent) }
+                }
+                // 高度由段评弹窗打开时读取，不需要重建阅读配置快照。
+                return
+            }
             is ConfigUpdate.SliderVibrator -> {
                 scope.launch {
                     readSettingsRepository.setSliderVibrator(update.value)
@@ -786,6 +828,8 @@ class ReadConfigUpdateDelegate(
         is ConfigUpdate.TitleLineSpacingSub ->
             intMutation(ReadStyleIntKey.TitleLineSpacingSub, value)
         is ConfigUpdate.TitleSize -> intMutation(ReadStyleIntKey.TitleSize, value)
+        is ConfigUpdate.TitleSizeRelative ->
+            booleanMutation(ReadStyleBooleanKey.TitleSizeRelative, value)
         is ConfigUpdate.TitleTopSpacing -> intMutation(ReadStyleIntKey.TitleTopSpacing, value)
         is ConfigUpdate.TitleBottomSpacing ->
             intMutation(ReadStyleIntKey.TitleBottomSpacing, value)

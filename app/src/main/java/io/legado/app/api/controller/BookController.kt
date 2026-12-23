@@ -4,7 +4,14 @@ import android.graphics.Bitmap
 import android.graphics.drawable.Drawable
 import androidx.core.graphics.drawable.toBitmap
 import com.bumptech.glide.Glide
+import com.google.gson.JsonParser
+import io.legado.app.R
 import io.legado.app.api.ReturnData
+import io.legado.app.api.ReaderWebChapter
+import io.legado.app.domain.gateway.ReadAloudSettingsGateway
+import io.legado.app.feature.reader.core.source.ReaderChapterSourceParser
+import io.legado.app.feature.reader.platform.AndroidReaderHtmlSemanticTextResolver
+import io.legado.app.help.readaloud.cast.CastAssignmentStore
 import io.legado.app.data.appDb
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookProgress
@@ -12,8 +19,10 @@ import io.legado.app.data.entities.BookSource
 import io.legado.app.help.AppWebDav
 import io.legado.app.help.CacheManager
 import io.legado.app.help.book.BookHelp
+import io.legado.app.help.book.ChapterCacheTheme
 import io.legado.app.help.book.ContentProcessor
 import io.legado.app.help.book.isLocal
+import io.legado.app.help.book.isLocalManga
 import io.legado.app.domain.gateway.BookshelfSettingsGateway
 import io.legado.app.help.glide.ImageLoader
 import io.legado.app.model.BookCover
@@ -46,25 +55,31 @@ object BookController {
     /**
      * 书架所有书籍
      */
-    val bookshelf: ReturnData
-        get() {
-            val books = appDb.bookDao.all
-            val returnData = ReturnData()
-            return if (books.isEmpty()) {
-                returnData.setErrorMsg("还没有添加小说")
-            } else {
-                val data = when (bookshelfGateway.currentSettings.bookshelfSort) {
-                    1 -> books.sortedByDescending { it.latestChapterTime }
-                    2 -> books.sortedWith { o1, o2 ->
-                        o1.name.cnCompare(o2.name)
-                    }
-
-                    3 -> books.sortedBy { it.order }
-                    else -> books.sortedByDescending { it.durChapterTime }
-                }
-                returnData.setData(data)
-            }
+    fun getBookshelf(parameters: Map<String, List<String>>): ReturnData {
+        val allBooks = appDb.bookDao.all
+        val books = if (parameters["source"]?.firstOrNull() == "legado-reader") {
+            // 插件 1.5.1 用 author#name 构建 Map，重复键会使整个书架加载失败。
+            allBooks.sortedByDescending { it.durChapterTime }
+                .distinctBy { "${it.author}#${it.name}" }
+        } else {
+            allBooks
         }
+        val returnData = ReturnData()
+        return if (books.isEmpty()) {
+            returnData.setErrorMsg("还没有添加小说")
+        } else {
+            val data = when (bookshelfGateway.currentSettings.bookshelfSort) {
+                1 -> books.sortedByDescending { it.latestChapterTime }
+                2 -> books.sortedWith { o1, o2 ->
+                    o1.name.cnCompare(o2.name)
+                }
+
+                3 -> books.sortedBy { it.order }
+                else -> books.sortedByDescending { it.durChapterTime }
+            }
+            returnData.setData(data)
+        }
+    }
 
     /**
      * 获取封面
@@ -114,7 +129,7 @@ object BookController {
         this.bookUrl = bookUrl
         val bitmap = runBlocking {
             ImageProvider.cacheImage(book, src, bookSource)
-            ImageProvider.getImage(book, src, width)
+            ImageProvider.loadReaderBitmap(book, src, bookSource, width)
         }
         return returnData.setData(bitmap)
     }
@@ -186,6 +201,9 @@ object BookController {
             return returnData.setErrorMsg("参数index不能为空, 请指定目录序号")
         }
         val book = appDb.bookDao.getBook(bookUrl)
+        if (book?.isLocalManga == true) {
+            return returnData.setErrorMsg(appCtx.getString(R.string.local_manga_requires_reader))
+        }
         val chapter = runBlocking {
             var chapter = appDb.bookChapterDao.getChapter(bookUrl, index)
             var wait = 0
@@ -199,26 +217,33 @@ object BookController {
         if (book == null || chapter == null) {
             return returnData.setErrorMsg("未找到")
         }
-        var content: String? = BookHelp.getContent(book, chapter)
-        if (content != null) {
-            val contentProcessor = ContentProcessor.get(book.name, book.origin)
-            content = runBlocking {
-                contentProcessor.getContent(book, chapter, content, includeTitle = false)
-                    .toString()
+        fun response(raw: String): ReturnData = runBlocking {
+            val processor = ContentProcessor.get(book)
+            val settings = processor.captureSettings()
+            val processed = processor.getContent(book, chapter, raw, includeTitle = false,
+                paragraphIndent = null, settings = settings)
+            if (parameters["format"]?.firstOrNull() != "semantic") {
+                return@runBlocking returnData.setData(processed.toString())
             }
-            return returnData.setData(content)
+            val labels = if (GlobalContext.get().get<ReadAloudSettingsGateway>().currentSettings.multiRoleCast) {
+                CastAssignmentStore.labelsForChapter(book.bookUrl, chapter.index)
+            } else emptyMap()
+            val title = chapter.getDisplayTitle(processor.getTitleReplaceRules(),
+                book.getUseReplaceRule(settings.replaceEnableDefault),
+                chineseConverterType = settings.chineseConverterType)
+            val source = ReaderChapterSourceParser.parse(chapter.index, title, processed.textList,
+                false, settings.adaptSpecialStyle, AndroidReaderHtmlSemanticTextResolver, labels)
+            returnData.setData(ReaderWebChapter.fromSource(source))
         }
-        val bookSource = appDb.bookSourceDao.getBookSource(book.origin)
-            ?: return returnData.setErrorMsg("未找到书源")
+        val bookSource = if (book.isLocal) null else appDb.bookSourceDao.getBookSource(book.origin)
+        val fingerprint = ChapterCacheTheme.current(bookSource)?.fingerprint
+        val content = BookHelp.getContent(book, chapter, fingerprint)
+        if (content != null) {
+            return response(content)
+        }
+        if (bookSource == null) return returnData.setErrorMsg("未找到书源")
         try {
-            content = runBlocking {
-                WebBook.getContentAwait(bookSource, book, chapter).let {
-                    val contentProcessor = ContentProcessor.get(book.name, book.origin)
-                    contentProcessor.getContent(book, chapter, it, includeTitle = false)
-                        .toString()
-                }
-            }
-            returnData.setData(content)
+            response(runBlocking { WebBook.getContentAwait(bookSource, book, chapter) })
         } catch (e: Exception) {
             returnData.setErrorMsg(e.stackTraceStr)
         }
@@ -258,7 +283,16 @@ object BookController {
         GSON.fromJsonObject<BookProgress>(postData)
             .onFailure { it.printOnDebug() }
             .getOrNull()?.let { bookProgress ->
-                appDb.bookDao.getBook(bookProgress.name, bookProgress.author)?.let { book ->
+                val url = JsonParser.parseString(postData).asJsonObject["url"]
+                    ?.takeUnless { it.isJsonNull }?.asString
+                val targetBook = if (url.isNullOrEmpty()) {
+                    appDb.bookDao.getBook(bookProgress.name, bookProgress.author)
+                } else {
+                    appDb.bookDao.getBook(url)
+                }
+                targetBook?.takeIf {
+                    it.name == bookProgress.name && it.author == bookProgress.author
+                }?.let { book ->
                     book.durChapterIndex = bookProgress.durChapterIndex
                     book.durChapterPos = bookProgress.durChapterPos
                     book.durChapterTitle = bookProgress.durChapterTitle
@@ -268,9 +302,7 @@ object BookController {
                     }
                     appDb.bookDao.update(book)
                     ReadBook.book?.let {
-                        if (it.name == bookProgress.name &&
-                            it.author == bookProgress.author
-                        ) {
+                        if (it.bookUrl == book.bookUrl) {
                             ReadBook.webBookProgress = bookProgress
                         }
                     }

@@ -55,8 +55,8 @@ import io.legado.app.help.book.addType
 import io.legado.app.help.book.getDisplayTagList
 import io.legado.app.help.book.getExportFileName
 import io.legado.app.help.book.isLocal
+import io.legado.app.help.book.supportsOrphanRecovery
 import io.legado.app.help.book.isNotShelf
-import io.legado.app.help.book.isSameNameAuthor
 import io.legado.app.help.book.isWebFile
 import io.legado.app.help.book.parseHighlightedTags
 import io.legado.app.help.book.removeType
@@ -71,6 +71,7 @@ import io.legado.app.model.ReadBook
 import io.legado.app.model.SourceCallBack
 import io.legado.app.model.analyzeRule.AnalyzeUrl
 import io.legado.app.model.localBook.LocalBook
+import io.legado.app.model.webBook.RelatedBooks
 import io.legado.app.model.webBook.WebBook
 import io.legado.app.ui.main.MainIntent
 import io.legado.app.ui.widget.components.image.cover.buildCoverImageRequest
@@ -85,10 +86,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -227,7 +225,6 @@ class BookInfoViewModel(
         currentBook?.bookUrl?.let {
             privateAccessGateway.revoke(PrivateUnlockTarget.Book(it))
         }
-        super.onCleared()
     }
 
     /** 详情页溢出菜单里的"标记/取消私密" */
@@ -412,7 +409,7 @@ class BookInfoViewModel(
             BookInfoIntent.SaveVariable -> saveVariableDraft()
             BookInfoIntent.DismissDialog -> dismissDialog()
             is BookInfoIntent.MenuAction -> handleMenuAction(intent.action)
-            is BookInfoIntent.AuthorClick -> onAuthorClick(intent.longClick)
+            is BookInfoIntent.AuthorClick -> onAuthorClick(intent.longClick, intent.author)
             is BookInfoIntent.BookNameClick -> onBookNameClick(intent.longClick)
             BookInfoIntent.OriginClick -> onOriginClick()
             BookInfoIntent.DismissAppLogSheet -> {
@@ -671,6 +668,26 @@ class BookInfoViewModel(
         }
     }
 
+    private fun toggleReadRecordDisabled() {
+        val book = currentBook?.takeIf { inBookshelf } ?: return
+        val disabled = !book.disableReadRecord
+        execute {
+            bookRepository.setReadRecordDisabled(book.bookUrl, disabled)
+        }.onSuccess { updated ->
+            if (updated != null) {
+                ReadBook.setReadRecordDisabled(updated.bookUrl, updated.disableReadRecord)
+                AudioPlay.book?.takeIf { it.bookUrl == updated.bookUrl }
+                    ?.disableReadRecord = updated.disableReadRecord
+                currentBook?.takeIf { it.bookUrl == updated.bookUrl }?.let {
+                    it.disableReadRecord = updated.disableReadRecord
+                    syncUiState()
+                }
+            }
+        }.onError {
+            showMessage(it.localizedMessage ?: context.getString(R.string.error))
+        }
+    }
+
     fun toggleSplitLongChapter() {
         currentBook?.takeIf { it.isLocal && it.type and BookType.text > 0 }?.let { book ->
             book.setSplitLongChapter(!book.getSplitLongChapter())
@@ -877,15 +894,10 @@ class BookInfoViewModel(
             if (book.order == 0) {
                 book.order = bookRepository.getMinOrder() - 1
             }
-            bookRepository.getBook(book.name, book.author)?.let {
-                book.durChapterIndex = it.durChapterIndex
-                book.durChapterPos = it.durChapterPos
-                book.durChapterTitle = it.durChapterTitle
-            }
-            book.save()
+            bookRepository.savePreservingReadingProgress(book)
             if (ReadBook.isCurrentBook(book)) {
                 ReadBook.replaceCurrentBook(book)
-            } else if (AudioPlay.book?.isSameNameAuthor(book) == true) {
+            } else if (AudioPlay.book?.bookUrl == book.bookUrl) {
                 AudioPlay.book = book
             }
             book
@@ -952,7 +964,7 @@ class BookInfoViewModel(
     private fun applyBookOnShelf(book: Book) {
         if (ReadBook.isCurrentBook(book)) {
             ReadBook.replaceCurrentBook(book)
-        } else if (AudioPlay.book?.isSameNameAuthor(book) == true) {
+        } else if (AudioPlay.book?.bookUrl == book.bookUrl) {
             AudioPlay.book = book
         }
         currentBook = book
@@ -1148,14 +1160,14 @@ class BookInfoViewModel(
             }
             WebBook.getBookInfo(scope, source, book, canReName = canReName)
                 .onSuccess(IO) { loadedBook ->
-                    val dbBook = bookRepository.getBook(loadedBook.name, loadedBook.author)
+                    val dbBook = bookRepository.getBook(loadedBook.bookUrl)
                     if (!inBookshelf && dbBook != null && !dbBook.isNotShelf && dbBook.origin == loadedBook.origin) {
                         dbBook.updateTo(loadedBook)
                         inBookshelf = true
                     }
                     currentBook = loadedBook
                     if (inBookshelf) {
-                        loadedBook.save()
+                        bookRepository.savePreservingReadingProgress(loadedBook)
                     }
                     // 爬取后的身份最可信（canReName 可能改写书名/作者），重算一次
                     refreshShelfDuplicates(loadedBook)
@@ -1273,13 +1285,18 @@ class BookInfoViewModel(
 
     private fun refreshMeta(book: Book) {
         execute {
+            val kindBefore = book.kind
             book.upKind()
             val userGroupIds = bookGroupRepository.getIdsSum()
             val groupAnd = userGroupIds and book.group
             val hasCustomGroup = book.group > 0L && groupAnd != 0L
             val groupNames = bookGroupRepository.getGroupNames(book.group).joinToString(",")
             val normalizedGroupNames = groupNames.ifBlank { null }
-            bookRepository.update(book)
+            // 只有 upKind 真改写出过差异才落库：全行写会失效书架查询，让正在播形变转场的
+            // 书架整屏重组（同一口径见 ReadBookLoadDelegate.initData）。
+            if (book.kind != kindBefore) {
+                bookRepository.update(book)
+            }
             val finalKinds = book.getDisplayTagList()
             val enabledRules = highlightTagRuleRepository.getEnabled()
             val (highlighted, regular) = parseHighlightedTags(finalKinds, enabledRules)
@@ -1342,7 +1359,7 @@ class BookInfoViewModel(
                         }
                         bookRepository.deleteChaptersByBook(oldBook.bookUrl)
                         bookRepository.insertChapters(*chapters.toTypedArray())
-                        ReadBook.onChapterListUpdated(book)
+                        ReadBook.onChapterListUpdated(book, oldBook.bookUrl)
                     }
                     currentBook = book
                     currentChapterList = chapters
@@ -1592,6 +1609,7 @@ class BookInfoViewModel(
             )
 
             BookInfoMenuAction.ToggleCanUpdate -> toggleCanUpdate()
+            BookInfoMenuAction.ToggleReadRecordDisabled -> toggleReadRecordDisabled()
             BookInfoMenuAction.ToggleSplitLongChapter -> toggleSplitLongChapter()
             BookInfoMenuAction.ToggleDeleteAlert -> toggleDeleteAlert()
             BookInfoMenuAction.ClearCache -> emitEffect(
@@ -1603,19 +1621,24 @@ class BookInfoViewModel(
                 )
             )
 
+            BookInfoMenuAction.CacheRecovery -> {
+                if (book.supportsOrphanRecovery) {
+                    emitEffect(BookInfoEffect.OpenCacheRecovery(book.bookUrl))
+                }
+            }
             BookInfoMenuAction.ShowLog -> showAppLog()
             BookInfoMenuAction.TogglePrivate -> toggleBookPrivate()
         }
     }
 
-    private fun onAuthorClick(longClick: Boolean) {
+    private fun onAuthorClick(longClick: Boolean, author: String? = null) {
         val book = currentBook ?: return
         emitEffect(
             BookInfoEffect.RunSourceCallback(
                 event = if (longClick) SourceCallBack.LONG_CLICK_AUTHOR else SourceCallBack.CLICK_AUTHOR,
                 source = bookSource,
                 book = book.uiCopy(),
-                action = BookInfoCallbackAction.Search(book.author),
+                action = BookInfoCallbackAction.Search(author ?: book.author),
             )
         )
     }
@@ -1820,6 +1843,8 @@ class BookInfoViewModel(
     }
 
     private fun onRelatedBooksMore(title: String, resolvedUrl: String) {
+        // 作者搜索兜底模块没有对应的发现页地址
+        if (resolvedUrl.isBlank()) return
         val source = bookSource ?: return
         emitEffect(
             BookInfoEffect.NavigateToExploreShow(
@@ -1972,16 +1997,26 @@ class BookInfoViewModel(
             delay(delayMillis)
             if (!isCurrentBookSource(book, source)) return@launch
 
-            val modules = parseRelatedBookModules(source)
-            if (modules.isEmpty()) {
-                currentRelatedBooks = emptyList()
-                syncUiState()
-                return@launch
-            }
-
             try {
                 val result = withContext(IO) {
-                    loadRelatedBooks(book, source, modules)
+                    val modules = RelatedBooks.load(book, source).map { module ->
+                        RelatedBooksUi(
+                            key = module.key,
+                            title = module.title,
+                            url = module.url,
+                            resolvedUrl = module.resolvedUrl,
+                            books = module.books.toImmutableList(),
+                        )
+                    }
+                    // 书源没有配置关联规则时，可按作者搜索兜底显示“作者其它作品”。
+                    if (modules.isEmpty() &&
+                        themeSettingsGateway.currentSettings.bookInfoAuthorSearchFallback &&
+                        source.ruleBookInfo?.relatedBooks.isNullOrBlank()
+                    ) {
+                        listOfNotNull(loadAuthorOtherWorks(book, source))
+                    } else {
+                        modules
+                    }
                 }
                 if (!isCurrentBookSource(book, source)) return@launch
                 currentRelatedBooks = result
@@ -1989,6 +2024,7 @@ class BookInfoViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Throwable) {
+                AppLog.put("关联书籍 relatedBooks 加载失败", e)
                 if (!isCurrentBookSource(book, source)) return@launch
                 currentRelatedBooks = emptyList()
                 syncUiState()
@@ -2000,56 +2036,46 @@ class BookInfoViewModel(
         return currentBook?.bookUrl == book.bookUrl && bookSource?.bookSourceUrl == source.bookSourceUrl
     }
 
-    private fun parseRelatedBookModules(source: BookSource): List<RelatedBooksDef> {
-        val modulesJson = source.ruleBookInfo?.relatedBooks
-        if (modulesJson.isNullOrBlank()) {
-            return emptyList()
-        }
+    private fun normalizeAuthorName(author: String): String {
+        return author.replace(AppPattern.authorRegex, "").trim()
+    }
+
+    /**
+     * 关联书籍的作者搜索兜底：用当前书源以作者名搜索第一页，
+     * 保留归一化后作者一致、排除当前书的结果。失败时静默为空，不影响页面其他内容。
+     */
+    private suspend fun loadAuthorOtherWorks(book: Book, source: BookSource): RelatedBooksUi? {
+        val author = normalizeAuthorName(book.author)
+        if (author.isBlank()) return null
         return try {
-            GSON.fromJsonArray<RelatedBooksDef>(modulesJson)
-                .getOrNull()
-                ?.filter { !it.url.isNullOrBlank() }
-                ?.map { it.copy(url = it.url!!.replace(Regex("\\s"), "")) }
-                ?: emptyList()
-        } catch (e: Exception) {
-            emptyList()
-        }
-    }
-
-    private suspend fun loadRelatedBooks(
-        book: Book,
-        source: BookSource,
-        modules: List<RelatedBooksDef>,
-    ): List<RelatedBooksUi> {
-        return coroutineScope {
-            modules.map { def ->
-                async {
-                    val url = def.url.orEmpty()
-                    val (resolvedUrl, books) = try {
-                        resolveAndExplore(source, url, book)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        url to emptyList()
-                    }
-                    RelatedBooksUi(
-                        key = def.key ?: def.title.orEmpty(),
-                        title = def.title.orEmpty(),
-                        url = url,
-                        resolvedUrl = resolvedUrl,
-                        books = books.filter { it.bookUrl != book.bookUrl }.toImmutableList(),
-                    )
+            val books = WebBook.searchBookAwait(
+                bookSource = source,
+                key = author,
+                page = 1,
+                filter = { _, itemAuthor, _ ->
+                    normalizeAuthorName(itemAuthor) == author
+                },
+            )
+            val currentName = book.name.trim()
+            val filtered = books
+                .map { it.apply { releaseHtmlData() } }
+                .filter {
+                    it.bookUrl != book.bookUrl && it.name.trim() != currentName
                 }
-            }.awaitAll().filter { it.books.isNotEmpty() }
+                .distinctBy { it.bookUrl.ifBlank { "${it.name}-${it.author}-${it.origin}" } }
+            RelatedBooksUi(
+                key = AUTHOR_OTHER_WORKS_KEY,
+                title = context.getString(R.string.book_other_works),
+                url = "",
+                resolvedUrl = "",
+                books = filtered.toImmutableList(),
+            ).takeIf { filtered.isNotEmpty() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            AppLog.put("按作者搜索关联书籍失败: ${source.bookSourceName}", e)
+            null
         }
-    }
-
-    private suspend fun resolveAndExplore(
-        source: BookSource,
-        url: String,
-        book: Book,
-    ): Pair<String, List<SearchBook>> {
-        return WebBook.exploreBookWithResolvedUrl(source, url, 1, book)
     }
 
     private fun showMessage(resId: Int) = showMessage(context.getString(resId))
@@ -2075,6 +2101,7 @@ class BookInfoViewModel(
             isLocal = isLocal,
             type = type,
             canUpdate = canUpdate,
+            disableReadRecord = disableReadRecord,
             splitLongChapter = getSplitLongChapter(),
             durChapterTitle = durChapterTitle,
             latestChapterTitle = latestChapterTitle,
@@ -2100,6 +2127,11 @@ class BookInfoViewModel(
             snapshot.tocHtml = tocHtml
             snapshot.downloadUrls = downloadUrls
         }
+    }
+
+    companion object {
+        /** 作者搜索兜底模块的固定 key，与书源规则的模块 key 区分开 */
+        private const val AUTHOR_OTHER_WORKS_KEY = "author-other-works"
     }
 }
 
@@ -2129,9 +2161,3 @@ private val BookInfoWebFile.isSupported: Boolean
 
 private val BookInfoWebFile.isSupportDecompress: Boolean
     get() = AppPattern.archiveFileRegex.matches(name)
-
-private data class RelatedBooksDef(
-    val key: String? = null,
-    val title: String? = null,
-    val url: String? = null,
-)

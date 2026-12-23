@@ -30,6 +30,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,9 +50,9 @@ import io.legado.app.ui.book.read.MarkingUiState
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.widget.components.AppTextField
 import io.legado.app.ui.widget.components.EmptyMessage
-import io.legado.app.ui.widget.components.button.series.MediumTonalButton
 import io.legado.app.ui.widget.components.dialog.ColorPickerSheet
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
+import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
 import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
 import io.legado.app.ui.widget.components.settingItem.TinyDropdownSettingItem
 import io.legado.app.ui.widget.components.text.AppText
@@ -100,21 +102,21 @@ fun MarkingSheet(
         mutableStateOf(MarkingEffect.fromStyle(editingStyle))
     }
     var markColor by remember(show, editing) {
-        mutableStateOf(MarkingEffect.colorOf(editingStyle))
+        mutableIntStateOf(MarkingEffect.colorOf(editingStyle))
     }
     // 隐藏透传：编辑下划线类标记时保留已有宽度/偏移/SVG（自定义模式没有这些控件）
     var underlineWidth by remember(show, editing) {
-        mutableStateOf(editingStyle?.underlineWidth ?: 1f)
+        mutableFloatStateOf(editingStyle?.underlineWidth ?: 1f)
     }
     var underlineOffset by remember(show, editing) {
-        mutableStateOf(editingStyle?.underlineOffset ?: 2f)
+        mutableFloatStateOf(editingStyle?.underlineOffset ?: 2f)
     }
     var underlineSvgPath by remember(show, editing) {
         mutableStateOf(editingStyle?.underlineSvgPath)
     }
     var showColorPicker by remember(show, editing) { mutableStateOf(false) }
     // 打开取色器的起始色：点尾部按钮用当前色，长按预设色则用被长按的色做基准微调
-    var colorPickerSeed by remember(show, editing) { mutableStateOf(markColor) }
+    var colorPickerSeed by remember(show, editing) { mutableIntStateOf(markColor) }
     val noteState = key(show, editing) {
         rememberTextFieldState(initialText = editing?.note ?: "")
     }
@@ -123,33 +125,27 @@ fun MarkingSheet(
         show = show,
         onDismissRequest = onDismissRequest,
         title = selection?.bookText?.takeIf { it.isNotBlank() } ?: editingAnchorText,
-        startAction = {
-            if (editing != null) {
-                MediumTonalButton(
-                    onClick = onDelete,
-                    icon = Icons.Default.Delete,
-                    contentDescription = stringResource(R.string.delete)
+        startSheetAction = if (editing != null) SheetAction(
+            onClick = onDelete,
+            icon = Icons.Default.Delete,
+            contentDescription = stringResource(R.string.delete),
+        ) else null,
+        endSheetAction = SheetAction(
+            onClick = {
+                val style = buildStyle(
+                    useRule = useRule,
+                    selectedRule = state.highlightRules.firstOrNull { it.id == selectedRuleId },
+                    effect = effect,
+                    markColor = markColor,
+                    underlineWidth = underlineWidth,
+                    underlineOffset = underlineOffset,
+                    underlineSvgPath = underlineSvgPath,
                 )
-            }
-        },
-        endAction = {
-            MediumTonalButton(
-                onClick = {
-                    val style = buildStyle(
-                        useRule = useRule,
-                        selectedRule = state.highlightRules.firstOrNull { it.id == selectedRuleId },
-                        effect = effect,
-                        markColor = markColor,
-                        underlineWidth = underlineWidth,
-                        underlineOffset = underlineOffset,
-                        underlineSvgPath = underlineSvgPath,
-                    )
-                    onSave(style, noteState.text.toString())
-                },
-                icon = Icons.Default.Save,
-                contentDescription = stringResource(android.R.string.ok)
-            )
-        }
+                onSave(style, noteState.text.toString())
+            },
+            icon = Icons.Default.Save,
+            contentDescription = stringResource(android.R.string.ok),
+        )
     ) {
         if (selection == null && editing == null) {
             // 编辑模式异步加载标记期间的占位，避免先空再弹内容
@@ -259,6 +255,7 @@ fun MarkingSheet(
                 placeholder = {
                     AppText(stringResource(R.string.bookmark_mark_note_hint))
                 },
+                placeholderText = stringResource(R.string.bookmark_mark_note_hint),
             )
         }
     }

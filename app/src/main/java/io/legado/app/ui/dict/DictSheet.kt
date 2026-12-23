@@ -2,6 +2,7 @@ package io.legado.app.ui.dict
 
 import android.annotation.SuppressLint
 import android.net.Uri
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
@@ -42,10 +43,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
+import io.legado.app.help.http.handleRenderProcessGone
 import io.legado.app.ui.rss.read.VisibleWebViewCompose
 import io.legado.app.ui.widget.components.EmptyMessage
-import io.legado.app.ui.widget.components.button.series.MediumTonalButton
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
+import io.legado.app.ui.widget.components.modalBottomSheet.SheetAction
 import io.legado.app.ui.widget.components.pager.pagerHeight
 import io.legado.app.ui.widget.components.pager.rememberPagerAnimatedHeight
 import io.legado.app.ui.widget.components.progressIndicator.AppCircularProgressIndicator
@@ -87,13 +89,11 @@ fun DictSheet(
         show = show && webPage == null,
         onDismissRequest = onDismissRequest,
         title = word,
-        endAction = {
-            MediumTonalButton(
-                onClick = { viewModel.onIntent(DictIntent.OpenSelectedRuleInWebView) },
-                icon = Icons.Default.OpenInBrowser,
-                contentDescription = stringResource(R.string.source_tab_web_view),
-            )
-        },
+        endSheetAction = SheetAction(
+            onClick = { viewModel.onIntent(DictIntent.OpenSelectedRuleInWebView) },
+            icon = Icons.Default.OpenInBrowser,
+            contentDescription = stringResource(R.string.source_tab_web_view),
+        ),
         contentPaddingEnabled = false,
         animateContentSize = false,
     ) {
@@ -130,7 +130,8 @@ private data class DictWebPage(
     val url: String,
 )
 
-@SuppressLint("SetJavaScriptEnabled")
+// MissingOnRenderProcessGone：该规则按 Java PSI 查构造调用，看不到 Kotlin 匿名对象里的 override。
+@SuppressLint("SetJavaScriptEnabled", "MissingOnRenderProcessGone")
 @Composable
 private fun DictWebSheet(
     page: DictWebPage?,
@@ -177,6 +178,12 @@ private fun DictWebSheet(
                                 url: String
                             ): Boolean =
                                 handleUrl(Uri.parse(url))
+
+                            // 渲染进程被系统回收时默认会连带杀掉宿主进程
+                            override fun onRenderProcessGone(
+                                view: WebView,
+                                detail: RenderProcessGoneDetail,
+                            ): Boolean = view.handleRenderProcessGone()
 
                             private fun handleUrl(uri: Uri): Boolean {
                                 if (uri.scheme == "http" || uri.scheme == "https") return false

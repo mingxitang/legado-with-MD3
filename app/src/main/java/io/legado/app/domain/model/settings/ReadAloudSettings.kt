@@ -46,6 +46,8 @@ enum class ReadAloudTimerMode(val storageValue: String) {
 
 data class ReadAloudSettings(
     val ttsEngine: String? = null,
+    /** 试听用的文本；null = 用内置默认。音色行长按试听按钮可改。 */
+    val voicePreviewText: String? = null,
     val ttsParagraphInterval: Int = 0,
     val audioCacheCleanTime: Int = 10,
     val ignoreAudioFocus: Boolean = false,
@@ -89,6 +91,24 @@ data class ReadAloudSettings(
      */
     val speechAnalysisReasoningLevel: String = AiReasoningLevel.OFF.storageValue,
     val useMultiSpeaker: Boolean = true,
+    /**
+     * 多角色分配：与 [useMultiSpeaker] 独立。开启后阅读器在对话开引号后渲染角色胶囊，
+     * 点击可手动分配角色；分配结果以 `<<角色名（声音池）>>` 标记写回章节正文。
+     */
+    val multiRoleCast: Boolean = false,
+    /**
+     * 背景音乐分配：阅读器在正文段首渲染配乐胶囊，朗读时按场景换 BGM。
+     * 胶囊只是视觉 span——不向 semanticContent 注入任何字符，所以 TTS 念不到它。
+     */
+    val bgmAssign: Boolean = false,
+    /**
+     * 每章开头是否把章节标题也念出来。
+     *
+     * 与阅读器的 `TitleMode == 隐藏` 完全独立：正文要不要显示标题管的是渲染，这里管的是
+     * 送进引擎的队列里有没有标题这一 cue。只有卷名没有正文的章节不受它影响（标题是唯一内容）。
+     * 修改后从下一次章节准备开始生效，不会打断正在读的这一章。
+     */
+    val readChapterTitle: Boolean = true,
     val defaultInterface: String = "classic",
     val contentSelectSpeakMode: Int = 0,
     val audioPreDownloadNum: Int = 10,

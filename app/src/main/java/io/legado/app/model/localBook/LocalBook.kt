@@ -14,13 +14,14 @@ import io.legado.app.data.appDb
 import io.legado.app.data.entities.BaseSource
 import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
+import io.legado.app.domain.model.LocalBookMetricInvalidation
+import io.legado.app.domain.gateway.ImportBookSettingsGateway
+import io.legado.app.domain.gateway.OtherSettingsGateway
+import io.legado.app.domain.gateway.ReadSettingsGateway
 import io.legado.app.exception.EmptyFileException
 import io.legado.app.exception.NoBooksDirException
 import io.legado.app.exception.NoStackTraceException
 import io.legado.app.exception.TocEmptyException
-import io.legado.app.domain.gateway.ImportBookSettingsGateway
-import io.legado.app.domain.gateway.OtherSettingsGateway
-import io.legado.app.domain.gateway.ReadSettingsGateway
 import io.legado.app.help.AppWebDav
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.ContentProcessor
@@ -33,6 +34,8 @@ import io.legado.app.help.book.getLocalUri
 import io.legado.app.help.book.getRemoteUrl
 import io.legado.app.help.book.isArchive
 import io.legado.app.help.book.isEpub
+import io.legado.app.help.book.isLocalManga
+import io.legado.app.help.book.isMarkdown
 import io.legado.app.help.book.isMobi
 import io.legado.app.help.book.isPdf
 import io.legado.app.help.book.isUmd
@@ -55,10 +58,10 @@ import io.legado.app.utils.inputStream
 import io.legado.app.utils.isAbsUrl
 import io.legado.app.utils.isContentScheme
 import io.legado.app.utils.isDataUrl
+import io.legado.app.utils.parseToUri
 import io.legado.app.utils.printOnDebug
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.runBlocking
-import org.apache.commons.text.StringEscapeUtils
 import org.koin.core.context.GlobalContext
 import splitties.init.appCtx
 import java.io.ByteArrayInputStream
@@ -73,6 +76,9 @@ import java.io.InputStream
  * 支持在线文件(txt epub umd 压缩文件 本地文件
  */
 object LocalBook {
+
+    /** 批量导入的单块提交规模；同时约束块事务持锁时长与书表失效次数 */
+    private const val IMPORT_COMMIT_CHUNK = 200
 
     private val otherSettingsGateway get() = GlobalContext.get().get<OtherSettingsGateway>()
     private val readSettingsGateway get() = GlobalContext.get().get<ReadSettingsGateway>()
@@ -116,7 +122,12 @@ object LocalBook {
         return kotlin.runCatching {
             val uri = book.bookUrl.toUri()
             if (uri.isContentScheme()) {
-                return@runCatching DocumentFile.fromSingleUri(appCtx, uri)!!.lastModified()
+                val modified = DocumentFile.fromSingleUri(appCtx, uri)?.lastModified() ?: 0L
+                if (modified != 0L || !book.isLocalManga || book.isLocalMangaArchive) {
+                    return@runCatching modified
+                }
+                val readable = readableMangaDirectoryUri(uri)
+                return@runCatching DocumentFile.fromSingleUri(appCtx, readable)?.lastModified() ?: 0L
             }
             val file = File(uri.path!!)
             if (file.exists()) {
@@ -128,7 +139,13 @@ object LocalBook {
 
     @Throws(TocEmptyException::class)
     fun getChapterList(book: Book): ArrayList<BookChapter> {
+        if (book.isLocalManga) {
+            // 目录重建同样是一次书本初始化：历史导入的 CBZ 在这里补生成封面。
+            LocalMangaFiles.upBookCover(book)
+        }
         val chapters = when {
+            book.isLocalManga -> LocalMangaFiles.chapters(book)
+
             book.isEpub -> {
                 EpubFile.getChapterList(book)
             }
@@ -143,6 +160,10 @@ object LocalBook {
 
             book.isMobi -> {
                 MobiFile.getChapterList(book)
+            }
+
+            book.isMarkdown -> {
+                MarkdownFile.getChapterList(book)
             }
 
             else -> {
@@ -179,7 +200,8 @@ object LocalBook {
     }
 
     fun getContent(book: Book, chapter: BookChapter): String? {
-        var content = try {
+        if (book.isLocalManga) return null
+        val content = try {
             when {
                 book.isEpub -> {
                     EpubFile.getContent(book, chapter)
@@ -197,6 +219,10 @@ object LocalBook {
                     MobiFile.getContent(book, chapter)
                 }
 
+                book.isMarkdown -> {
+                    MarkdownFile.getContent(book, chapter)
+                }
+
                 else -> {
                     TextFile.getContent(book, chapter)
                 }
@@ -206,17 +232,39 @@ object LocalBook {
             AppLog.put("获取本地书籍内容失败\n${e.localizedMessage}", e)
             "获取本地书籍内容失败\n${e.localizedMessage}"
         }
-        if (book.isEpub) {
-            content ?: return null
-            if (content.indexOf('&') > -1) {
-                content = content.replace("&lt;img", "&lt; img", true)
-                return StringEscapeUtils.unescapeHtml4(content)
-            }
-        }
-        if (content.isNullOrEmpty() && !chapter.isVolume) {
-            return null
-        }
+        // EPUB's mixed-channel emitter already decodes plain text once. Rich text is
+        // decoded by the reader parser; decoding here would corrupt literal entities.
+        // An empty chapter body ("") is a valid blank page and renders through the
+        // title pipeline; only null means the content is genuinely unavailable.
         return content
+    }
+
+    internal fun upgradeCachedRubyText(book: Book, chapter: BookChapter, cached: String): String? = try {
+        when {
+            book.isEpub -> EpubFile.upgradeCachedRubyText(book, chapter, cached)
+            book.isMobi -> MobiFile.upgradeCachedRubyText(book, chapter, cached)
+            else -> null
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        AppLog.put("本地注音缓存检查失败: chapter=${chapter.index}, ${error.javaClass.simpleName}")
+        null
+    }
+
+    /** Optional original markup. Failure must never replace the authoritative chapter text. */
+    fun getPresentation(book: Book, chapter: BookChapter): io.legado.app.feature.reader.core.source.ReaderLocalPresentation? = try {
+        when {
+            book.isEpub -> EpubFile.getPresentation(book, chapter)
+            book.isMobi -> MobiFile.getPresentation(book, chapter)
+            book.isMarkdown -> MarkdownFile.getPresentation(book, chapter)
+            else -> null
+        }
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        AppLog.put("本地呈现读取失败: chapter=${chapter.index}, ${error.javaClass.simpleName}")
+        null
     }
 
     fun getCoverPath(book: Book): String {
@@ -245,33 +293,65 @@ object LocalBook {
     /**
      * 导入本地文件
      */
-    fun importFile(uri: Uri): Book {
-        val input = FileDoc.fromUri(uri, false)
-        if (input.isDir) return importMangaDirectory(input)
-        val bookUrl: String
-        //updateTime变量不要修改,否则会导致读取不到缓存
-        val (fileName, _, _, updateTime, _) = FileDoc.fromUri(uri, false).apply {
-            if (size == 0L) throw EmptyFileException("Unexpected empty File")
+    fun importFile(uri: Uri): Book = importFiles(uri).first()
 
-            bookUrl = toString()
+    private data class NewExport(
+        val privateBook: Boolean,
+        val groupMask: Long,
+        val knownNameAuthor: Pair<String, String>?,
+    )
+
+    /** A newly generated external document must never rebind a stale or existing book. */
+    internal fun importNewExport(
+        uri: Uri, privateBook: Boolean, groupMask: Long,
+        knownNameAuthor: Pair<String, String>? = null,
+    ): Book = importSingleFile(
+        FileDoc.fromUri(uri, false), newExport = NewExport(privateBook, groupMask, knownNameAuthor),
+    )
+
+    private fun importSingleFile(
+        input: FileDoc,
+        comicArchive: Boolean = false,
+        newExport: NewExport? = null,
+    ): Book {
+        if (input.size == 0L) throw EmptyFileException("Unexpected empty File")
+        val (fileName, _, _, updateTime) = input
+        val bookUrl = input.toString()
+        val type = if (comicArchive) {
+            BookType.local or BookType.image or BookType.archive
+        } else {
+            BookType.local or BookType.text
         }
         var book = appDb.bookDao.getBook(bookUrl)
+        if (newExport != null && (book != null || appDb.bookDao.hasFile(fileName))) {
+            throw java.io.IOException("Exported file conflicts with an existing local book")
+        }
         if (book == null) {
-            val nameAuthor = analyzeNameAuthor(fileName)
+            // 源文件被删掉后重新导入同名文件时，书架里那条记录只是文件位置失效；
+            // 直接 insert 会再裂出一条同名书，应先把它接回这次导入的文件。
+            val reusableBook = if (newExport == null) findReusableStaleLocalBook(bookUrl, fileName) else null
+            if (reusableBook != null) {
+                return rebindLocalBook(reusableBook, bookUrl, fileName, type.takeIf { comicArchive })
+            }
+            // The recovery TXT exporter already knows these fields; the file name may be truncated or numbered.
+            val nameAuthor = newExport?.knownNameAuthor ?: analyzeNameAuthor(fileName)
             book = Book(
-                type = BookType.text or BookType.local,
+                type = type,
                 bookUrl = bookUrl,
                 name = nameAuthor.first,
                 author = nameAuthor.second,
                 originName = fileName,
+                isPrivate = newExport?.privateBook ?: false,
+                group = newExport?.groupMask ?: 0L,
                 latestChapterTime = updateTime,
                 order = appDb.bookDao.minOrder - 1
             )
             upBookInfo(book)
             book.upKind()
-            appDb.bookDao.insert(book)
+            if (newExport == null) appDb.bookDao.insert(book) else appDb.bookDao.insertNewLocalBook(book)
         } else {
             deleteBook(book, false)
+            if (comicArchive) book.type = type
             upBookInfo(book)
             book.upKind()
             // 触发 isLocalModified
@@ -280,7 +360,70 @@ object LocalBook {
             appDb.bookChapterDao.delByBook(bookUrl)
             appDb.bookDao.update(book)
         }
+        // 同路径重导时 latestChapterTime 固定为 0、新建导入也可能沿用移出书架前的校验戳，
+        // 替换后的文件可能保持同一校验戳，必须按书籍失效大小缓存，否则会继续命中旧文件的大小
+        LocalBookMetricInvalidation.notifyChanged(bookUrl)
         return book
+    }
+
+    /**
+     * 找出"同名、但文件已经读不到"的旧记录，用于把重新导入的同名文件接回这条记录。
+     * 判据见 [planLocalBookImportReuse]。
+     */
+    private fun findReusableStaleLocalBook(importedBookUrl: String, fileName: String): Book? {
+        if (fileName.isBlank()) return null
+        val existingBook = appDb.bookDao.getBookByFileName(fileName) ?: return null
+        return planLocalBookImportReuse(
+            existingBook = existingBook,
+            existingFileReadable = isBookFileReadable(existingBook),
+            importedFileName = fileName,
+            importedBookUrl = importedBookUrl,
+        )
+    }
+
+    /**
+     * 记录的文件是否还读得到。
+     *
+     * 这里刻意不做 [io.legado.app.help.book.getLocalUri] 那样的兜底搜索：那条路径会顺手
+     * 迁移主键，探测本身不应该有副作用；只按 `bookUrl` 直接开一次流。
+     */
+    private fun isBookFileReadable(book: Book): Boolean {
+        val stream = book.bookUrl.parseToUri().inputStream(appCtx).getOrNull() ?: return false
+        stream.use { }
+        return true
+    }
+
+    /**
+     * 把失效记录迁到新文件上：保留分组、阅读进度等用户数据，清掉旧目录、缓存与封面。
+     */
+    private fun rebindLocalBook(
+        staleBook: Book,
+        newBookUrl: String,
+        fileName: String,
+        type: Int?,
+    ): Book {
+        val oldBook = staleBook.copy()
+        deleteBook(oldBook, false)
+        val reboundBook = oldBook.copy(
+            bookUrl = newBookUrl,
+            originName = fileName,
+            type = type ?: oldBook.type,
+        )
+        // 触发 isLocalModified：旧目录的正文偏移对新文件没有意义，必须重新解析
+        reboundBook.latestChapterTime = 0
+        upBookInfo(reboundBook)
+        reboundBook.upKind()
+        appDb.runInTransaction {
+            // 旧主键下的章节随记录一起废弃，避免留下查不到的脏行
+            appDb.bookChapterDao.delByBook(oldBook.bookUrl)
+            appDb.bookDao.replace(oldBook, reboundBook)
+            BookHelp.updateCacheFolder(oldBook, reboundBook)
+        }
+        oldBook.removeLocalUriCache()
+        reboundBook.removeLocalUriCache()
+        // 新路径之前可能被测过大小（如曾导入后又移除），接回后同样按书籍失效
+        LocalBookMetricInvalidation.notifyChanged(newBookUrl)
+        return reboundBook
     }
 
     fun importMangaDirectory(directory: FileDoc): Book {
@@ -306,11 +449,14 @@ object LocalBook {
             appDb.bookChapterDao.delByBook(bookUrl)
             appDb.bookDao.update(book)
         }
+        // 原地覆盖图片不改变目录时间；移出书架后再导入同一目录同样可能沿用旧校验戳
+        LocalBookMetricInvalidation.notifyChanged(bookUrl)
         return book
     }
 
     fun upBookInfo(book: Book) {
         when {
+            book.isLocalManga -> LocalMangaFiles.upBookCover(book)
             book.isEpub -> EpubFile.upBookInfo(book)
             book.isUmd -> UmdFile.upBookInfo(book)
             book.isPdf -> PdfFile.upBookInfo(book)
@@ -331,7 +477,7 @@ object LocalBook {
         }
         return files.map {
             saveBookFile(FileInputStream(it), saveFileName ?: it.name).let { uri ->
-                importFile(uri).apply {
+                importSingleFile(FileDoc.fromUri(uri, false)).apply {
                     //附加压缩包名称 以便解压文件被删后再解压
                     origin = "${BookType.localTag}::${archiveFileDoc.name}"
                     addType(BookType.archive)
@@ -344,42 +490,39 @@ object LocalBook {
 
     /* 批量导入 支持自动导入压缩包的支持书籍 */
     fun importFiles(uri: Uri): List<Book> {
-        val books = mutableListOf<Book>()
         val fileDoc = FileDoc.fromUri(uri, false)
-        if (ArchiveUtils.isArchive(fileDoc.name)) {
-            val entries = ArchiveUtils.getArchiveFilesName(fileDoc)
-            val isComicArchive = entries.any { entry ->
-                entry.substringAfterLast('.', "").lowercase() in
-                        setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp")
-            }
-            if (isComicArchive) {
-                books += importFile(uri).apply {
-                    type = BookType.local or BookType.image or BookType.archive
-                    origin = BookType.localTag
-                    upKind()
-                    save()
-                }
-            } else {
-                books.addAll(importArchiveFile(uri) { it.matches(AppPattern.bookFileRegex) })
-            }
+        if (!ArchiveUtils.isArchive(fileDoc.name)) return listOf(importSingleFile(fileDoc))
+        return if (LocalMangaFiles.isMangaArchive(fileDoc)) {
+            listOf(importSingleFile(fileDoc, comicArchive = true))
         } else {
-            books.add(importFile(uri))
+            importArchiveFile(uri) { it.matches(AppPattern.bookFileRegex) }
         }
-        return books
     }
 
+    /**
+     * 批量导入按块提交：逐本 insert 每本都会广播一次书表失效，书架各 Flow 收到后
+     * 对整架全量重查重排，数千本规模形成 O(n²) 分配风暴。分块事务把失效次数压到
+     * 块数，块内有界持锁。
+     *
+     * 失败语义（骨架见 [importInChunks]）：块事务内不吞异常——Android SQLite 的
+     * 嵌套事务失败会静默毒化外层事务，块内 runCatching 吞掉异常后外层可能已整体
+     * 回滚，而错误计数只记了个别本，计数与落库不一致。任一本抛错即让异常越过块
+     * 事务边界（整块回滚有保证），该块退回逐本无事务重放，单本失败按本隔离计数。
+     */
     fun importFiles(uris: List<Uri>) {
         var errorCount = 0
-        uris.forEach { uri ->
-            val fileDoc = FileDoc.fromUri(uri, false)
-            kotlin.runCatching {
-                importFiles(uri)
-            }.onFailure {
-                AppLog.put("ImportFile Error:\nFile $fileDoc\n${it.localizedMessage}", it)
+        importInChunks(
+            items = uris,
+            chunkSize = IMPORT_COMMIT_CHUNK,
+            importOne = { uri -> importFiles(uri) },
+            runChunkInTransaction = { block -> appDb.runInTransaction { block() } },
+            onImportError = { uri, error ->
+                val fileDoc = FileDoc.fromUri(uri, false)
+                AppLog.put("ImportFile Error:\nFile $fileDoc\n${error.localizedMessage}", error)
                 errorCount += 1
-            }
-        }
-        if (errorCount == uris.size) {
+            },
+        )
+        if (uris.isNotEmpty() && errorCount >= uris.size) {
             throw NoStackTraceException("ImportFiles Error:\nAll input files occur error")
         }
     }
@@ -580,6 +723,8 @@ object LocalBook {
                             localBook.origin = newBook.origin
                         }
                     }
+                    // 远程恢复的文件可能落在原路径（校验戳不变）或新路径，之前可能记为测不到
+                    LocalBookMetricInvalidation.notifyChanged(localBook.bookUrl)
                 }
             }
             return true

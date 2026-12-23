@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
+import io.legado.app.ui.widget.components.coui.appVerticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.LibraryBooks
@@ -51,19 +51,22 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
-import io.legado.app.ui.book.bookmark.AllBookmarkActivity
-import io.legado.app.ui.book.toc.rule.TxtTocRuleActivity
-import io.legado.app.ui.dict.rule.DictRuleActivity
+import io.legado.app.feature.settings.search.SearchableSetting
 import io.legado.app.ui.file.FileManageActivity
-import io.legado.app.ui.replace.ReplaceRuleActivity
+import io.legado.app.ui.main.LocalMainPageIndex
+import io.legado.app.ui.main.LocalMainPagerTopBarHost
+import io.legado.app.ui.main.MainPagerPageChromeEffect
 import io.legado.app.ui.theme.adaptiveContentPadding
+import io.legado.app.ui.theme.LocalBottomOverlayPadding
 import io.legado.app.ui.widget.components.AppScaffold
 import io.legado.app.ui.widget.components.SplicedColumnGroup
 import io.legado.app.ui.widget.components.button.series.SmallPlainButton
+import io.legado.app.ui.widget.components.icon.AppIcons
 import io.legado.app.ui.widget.components.settingItem.ClickableSettingItem
 import io.legado.app.ui.widget.components.settingItem.SwitchSettingItem
 import io.legado.app.ui.widget.components.topbar.GlassMediumFlexibleTopAppBar
 import io.legado.app.ui.widget.components.topbar.GlassTopAppBarDefaults
+import io.legado.app.ui.widget.components.topbar.TopBarNavigationButton
 import kotlinx.coroutines.flow.collectLatest
 import org.koin.androidx.compose.koinViewModel
 
@@ -75,7 +78,8 @@ fun MyRouteScreen(
     viewModel: MyViewModel = koinViewModel(),
     onOpenSettings: () -> Unit,
     onNavigateToChat: () -> Unit,
-    onNavigate: (PrefClickEvent) -> Unit
+    onNavigate: (PrefClickEvent) -> Unit,
+    onBackClick: (() -> Unit)? = null,
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -107,6 +111,7 @@ fun MyRouteScreen(
         onOpenSettings = onOpenSettings,
         onNavigateToChat = onNavigateToChat,
         onNavigate = onNavigate,
+        onBackClick = onBackClick,
     )
 }
 
@@ -118,28 +123,54 @@ fun MyScreen(
     onOpenSettings: () -> Unit,
     onNavigateToChat: () -> Unit,
     onNavigate: (PrefClickEvent) -> Unit,
+    onBackClick: (() -> Unit)? = null,
 ) {
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
+    val pagerTopBarHost = LocalMainPagerTopBarHost.current
+    val mainPageIndex = LocalMainPageIndex.current
+    if (pagerTopBarHost != null) {
+        MainPagerPageChromeEffect(
+            host = pagerTopBarHost,
+            pageIndex = mainPageIndex,
+            subtitle = null,
+            actions = {},
+        )
+    }
     AppScaffold(
-        modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
-        contentWindowInsets = WindowInsets.systemBars
-            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top),
+        modifier = if (pagerTopBarHost != null) {
+            Modifier
+        } else {
+            Modifier.nestedScroll(scrollBehavior.nestedScrollConnection)
+        },
+        contentWindowInsets = if (pagerTopBarHost != null) {
+            WindowInsets(0)
+        } else {
+            WindowInsets.systemBars
+                .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+        },
         topBar = {
-            GlassMediumFlexibleTopAppBar(
-                title = stringResource(R.string.my),
-                actions = {},
-                scrollBehavior = scrollBehavior
-            )
+            if (pagerTopBarHost == null) {
+                GlassMediumFlexibleTopAppBar(
+                    title = stringResource(R.string.my),
+                    navigationIcon = {
+                        if (onBackClick != null) {
+                            TopBarNavigationButton(onClick = onBackClick)
+                        }
+                    },
+                    actions = {},
+                    scrollBehavior = scrollBehavior
+                )
+            }
         }
     ) { padding ->
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .appVerticalScroll(rememberScrollState())
                 .padding(
                     adaptiveContentPadding(
                         top = padding.calculateTopPadding(),
-                        bottom = 120.dp
+                        bottom = 120.dp.coerceAtLeast(LocalBottomOverlayPadding.current)
                     )
                 )
         ) {
@@ -161,7 +192,7 @@ fun MyScreen(
                 ClickableSettingItem(
                     title = stringResource(R.string.book_source_manage),
                     description = stringResource(R.string.book_source_manage_desc),
-                    imageVector = Icons.Default.Source,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Source),
                     onClick = {
                         onNavigate(
                             PrefClickEvent.OpenBookSourceManage
@@ -170,34 +201,26 @@ fun MyScreen(
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.replace_purify),
-                    imageVector = Icons.Default.FindReplace,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.FindReplace),
                     onClick = {
                         onNavigate(
-                            PrefClickEvent.StartActivity(ReplaceRuleActivity::class.java)
+                            PrefClickEvent.OpenReplaceRules
                         )
                     }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.txt_toc_rule),
-                    imageVector = Icons.AutoMirrored.Filled.Rule,
-                    onClick = {
-                        onNavigate(
-                            PrefClickEvent.StartActivity(TxtTocRuleActivity::class.java)
-                        )
-                    }
+                    imageVector = AppIcons.leadingOrNull(Icons.AutoMirrored.Filled.Rule),
+                    onClick = { onNavigate(PrefClickEvent.OpenTxtTocRule) }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.dict_rule),
-                    imageVector = Icons.AutoMirrored.Filled.LibraryBooks,
-                    onClick = {
-                        onNavigate(
-                            PrefClickEvent.StartActivity(DictRuleActivity::class.java)
-                        )
-                    }
+                    imageVector = AppIcons.leadingOrNull(Icons.AutoMirrored.Filled.LibraryBooks),
+                    onClick = { onNavigate(PrefClickEvent.OpenDictRule) }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.highlight_tag_config),
-                    imageVector = Icons.Default.Sell,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Sell),
                     onClick = { onNavigate(PrefClickEvent.OpenHighlightTagRule) }
                 )
             }
@@ -207,54 +230,52 @@ fun MyScreen(
             ) {
                 ClickableSettingItem(
                     title = stringResource(R.string.ai_chat),
-                    imageVector = Icons.Default.AutoAwesome,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.AutoAwesome),
                     onClick = onNavigateToChat
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.setting),
-                    imageVector = Icons.Default.Settings,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Settings),
                     onClick = {
                         onOpenSettings()
                     }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.bookmark),
-                    imageVector = Icons.Default.Bookmark,
-                    onClick = {
-                        onNavigate(PrefClickEvent.StartActivity(AllBookmarkActivity::class.java))
-                    }
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Bookmark),
+                    onClick = { onNavigate(PrefClickEvent.OpenAllBookmark) }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.read_record),
-                    imageVector = Icons.Default.History,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.History),
                     onClick = {
                         onNavigate(PrefClickEvent.OpenReadRecord)
                     }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.cache_management),
-                    imageVector = Icons.Default.Download,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Download),
                     onClick = {
                         onNavigate(PrefClickEvent.OpenBookCacheManage)
                     }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.file_manage),
-                    imageVector = Icons.Default.Folder,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Folder),
                     onClick = {
                         onNavigate(PrefClickEvent.StartActivity(FileManageActivity::class.java))
                     }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.about),
-                    imageVector = Icons.Default.Info,
+                    imageVector = AppIcons.leadingOrNull(Icons.Default.Info),
                     onClick = {
                         onNavigate(PrefClickEvent.OpenAbout)
                     }
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.exit),
-                    imageVector = Icons.AutoMirrored.Filled.ExitToApp,
+                    imageVector = AppIcons.leadingOrNull(Icons.AutoMirrored.Filled.ExitToApp),
                     onClick = {
                         onNavigate(PrefClickEvent.ExitApp)
                     }
@@ -279,7 +300,7 @@ fun WebServiceSettingBlock(
             } else {
                 stringResource(R.string.web_service_desc)
             },
-            imageVector = Icons.Default.Web,
+            imageVector = AppIcons.leadingOrNull(Icons.Default.Web),
             checked = uiState.isWebServiceRun,
             onCheckedChange = { onToggleWebService() }
         )

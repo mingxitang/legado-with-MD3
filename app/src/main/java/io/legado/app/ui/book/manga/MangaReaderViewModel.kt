@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import io.legado.app.R
 import io.legado.app.data.model.MangaFooterConfig
+import io.legado.app.data.repository.manga.MangaImageSource
 import io.legado.app.data.repository.manga.MangaReaderActionPaymentResult
 import io.legado.app.data.repository.manga.MangaReaderActionRepository
 import io.legado.app.domain.gateway.MangaReaderSessionFactory
@@ -59,6 +60,7 @@ class MangaReaderViewModel(
     private var pendingExplicitChapterIndex: Int? = null
     private var pagerScrollInProgress = false
     private var deferredReadySession: MangaSessionState? = null
+    private var initializationRequest: MangaReaderIntent.Initialize? = null
 
     private val _uiState = MutableStateFlow(MangaReaderUiState())
     val uiState = _uiState.asStateFlow()
@@ -88,14 +90,16 @@ class MangaReaderViewModel(
         viewModelScope.launch {
             mangaSettingsGateway.settings.collect { settings ->
                 latestMangaSettings = settings
-                readerSession.execute(
-                    MangaSessionCommand.PrefetchCountChanged(
-                        if (settings.autoOfflineCache) settings.chapterPrefetchCount else 0,
-                    )
-                )
+                syncPrefetchCounts()
                 _uiState.update { state ->
                     state.copy(settings = readSettings(settings))
                 }
+            }
+        }
+        viewModelScope.launch {
+            readSettingsGateway.settings.collect {
+                syncPrefetchCounts()
+                _uiState.update { it.copy(settings = readSettings(latestMangaSettings)) }
             }
         }
         viewModelScope.launch {
@@ -112,8 +116,23 @@ class MangaReaderViewModel(
         }
     }
 
+    /** 方向/数量只有共享阅读设置一个 owner；自动离线开关只控制整章下载。 */
+    private suspend fun syncPrefetchCounts() {
+        val read = readSettingsGateway.currentSettings
+        readerSession.execute(
+            MangaSessionCommand.PrefetchCountChanged(
+                nextCount = read.preDownloadNum,
+                prevCount = read.preDownloadNumPrev,
+                autoOfflineCache = latestMangaSettings.autoOfflineCache,
+            )
+        )
+    }
+
     fun onIntent(intent: MangaReaderIntent) {
         when (intent) {
+            is MangaReaderIntent.RequestAdjacentChapter -> executeSession(
+                MangaSessionCommand.RequestAdjacentChapter(intent.chapterIndex)
+            )
             is MangaReaderIntent.Initialize -> initialize(intent)
             MangaReaderIntent.ResumeSession -> executeSession(MangaSessionCommand.Resume)
             MangaReaderIntent.PauseSession -> executeSession(MangaSessionCommand.Pause)
@@ -222,10 +241,22 @@ class MangaReaderViewModel(
             MangaReaderIntent.CloseReader -> closeReader()
             MangaReaderIntent.ToggleMenu -> setMenuVisible(!_uiState.value.menuVisible)
             MangaReaderIntent.HideMenu -> setMenuVisible(false)
-            MangaReaderIntent.Retry -> launchAction {
-                showLoading()
-                invalidateCurrentChapter()
-                executeSession(MangaSessionCommand.RetryChapter(readerSession.state.value.chapterIndex))
+            MangaReaderIntent.Retry -> {
+                val session = readerSession.state.value
+                if (session.openError != null) {
+                    initializationRequest?.let(::openSession)
+                } else {
+                    launchAction {
+                        showLoading()
+                        // Reauthorizing a local folder only needs to retry listing it.
+                        if ((session.currentChapter as? MangaChapterState.Failed)
+                                ?.canReselectBookDirectory != true
+                        ) {
+                            invalidateCurrentChapter()
+                        }
+                        executeSession(MangaSessionCommand.RetryChapter(session.chapterIndex))
+                    }
+                }
             }
             MangaReaderIntent.PreviousChapter -> openRelativeChapter(-1)
             MangaReaderIntent.NextChapter -> openRelativeChapter(1)
@@ -257,6 +288,10 @@ class MangaReaderViewModel(
             MangaReaderIntent.CloseSettings -> closeSettings()
             MangaReaderIntent.OpenSourceActions -> showSheet(MangaReaderSheet.SourceActions)
             MangaReaderIntent.OpenCacheActions -> showSheet(MangaReaderSheet.CacheActions)
+            // 点击区域从设置面板「全局」页进入：保留菜单与当前分类，关闭 sheet 后回到同一页
+            MangaReaderIntent.OpenClickActions -> _uiState.update {
+                it.copy(activeSheet = MangaReaderSheet.ClickActions)
+            }
             is MangaReaderIntent.CacheChapters -> cacheChapters(intent.selection)
             MangaReaderIntent.ToggleAutoRead -> _uiState.update {
                 it.copy(
@@ -265,8 +300,9 @@ class MangaReaderViewModel(
                     menuVisible = it.settingsCategory == MangaReaderSettingsCategory.AUTO_READ,
                 )
             }
+            // 只关闭 sheet：从设置面板内打开的 sheet 关闭后应回到原分类，而不是收起整个面板
             MangaReaderIntent.DismissSheet -> _uiState.update {
-                it.copy(activeSheet = null, changeSourceBook = null, settingsCategory = null)
+                it.copy(activeSheet = null, changeSourceBook = null)
             }
             is MangaReaderIntent.UpdateSetting -> updateSetting(intent.key, intent.value)
             is MangaReaderIntent.UpdateMenuPaletteStyle -> updateMangaPreference {
@@ -282,6 +318,13 @@ class MangaReaderViewModel(
                 intent.requestId,
                 MangaPageLoadState.Ready,
             )
+
+            is MangaReaderIntent.PageSourceLoaded -> _uiState.update { state ->
+                val pages = state.pages.map { page ->
+                    if (page is MangaReaderItemUi.Page) page.reduceSourceLoaded(intent.requestId) else page
+                }.toImmutableList()
+                if (pages == state.pages) state else state.copy(pages = pages)
+            }
 
             is MangaReaderIntent.PageLoadFailed -> updatePageLoadState(
                 intent.requestId,
@@ -324,6 +367,7 @@ class MangaReaderViewModel(
                 }
             }
 
+            is MangaReaderIntent.SaveTranslatedImage -> saveImage(intent.url)
             is MangaReaderIntent.ExecutePageAction -> executePageAction(intent.action)
             is MangaReaderIntent.MessageShown -> _uiState.update { state ->
                 state.copy(
@@ -336,6 +380,14 @@ class MangaReaderViewModel(
     }
 
     private fun initialize(intent: MangaReaderIntent.Initialize) {
+        // Nav3 can recreate the route composition after a child page. This entry's VM
+        // already owns the session, including a pending chapter result or open command.
+        if (initializationRequest == intent) return
+        initializationRequest = intent
+        openSession(intent)
+    }
+
+    private fun openSession(intent: MangaReaderIntent.Initialize) {
         showLoading()
         viewModelScope.launch {
             readerSession.execute(
@@ -375,9 +427,7 @@ class MangaReaderViewModel(
             failureMessageRes = R.string.manga_reader_save_failed,
         ) {
             val book = requireNotNull(readerSession.state.value.book)
-            check(actionRepository.saveImage(url, book.bookUrl, book.sourceOrigin)) {
-                ""
-            }
+            actionRepository.saveImage(url, book.bookUrl, book.sourceOrigin)
         }
     }
 
@@ -421,12 +471,18 @@ class MangaReaderViewModel(
         if (book == null) {
             session.openError?.let {
                 showError(it, fallbackRes = R.string.manga_reader_init_failed)
+                _uiState.update { state ->
+                    state.copy(canReselectBookDirectory = session.canReselectBookDirectory)
+                }
             }
             return
         }
         val current = session.currentChapter
         if (current !is MangaChapterState.Ready) {
-            if (pendingExplicitChapterIndex == session.chapterIndex) {
+            if (current is MangaChapterState.Failed && current.canReselectBookDirectory) {
+                pendingExplicitChapterIndex = null
+                showError(current.message, canReselectBookDirectory = true)
+            } else if (pendingExplicitChapterIndex == session.chapterIndex) {
                 // 显式跳章失败后立即放开门闩：否则目标页一直不可见时，
                 // 之后对该章的目录/上一章点击会被 openChapter 静默吞掉。
                 if (current is MangaChapterState.Failed) pendingExplicitChapterIndex = null
@@ -472,8 +528,10 @@ class MangaReaderViewModel(
                         pageIndex = page.pageIndex,
                         pageCount = page.pageCount,
                         chapterName = chapter.chapterTitle,
+                        chapterSubject = chapter.chapterSubject,
                         loadState = existing?.loadState ?: MangaPageLoadState.Queued,
                         retryRevision = existing?.retryRevision ?: 0,
+                        sourceReady = existing?.sourceReady ?: false,
                     )
                 }
             }
@@ -578,12 +636,20 @@ class MangaReaderViewModel(
             val sourceCustomButtonAvailable = actionRepository
                 .refreshSource(book.sourceOrigin)
                 ?.customButton == true
+            // 数据查询期间会话可能已推进；旧快照不能再次发布为当前章节窗口。
+            if (readerSession.state.value != session) return@launch
             val previousItems = makePreviousItems(session.previousChapter)
             val nextItems = makeNextItems(session.nextChapter)
             val items = (previousItems + chapterItems(current.chapter) + nextItems).toImmutableList()
             val safePosition = (previousItems.size + session.pageIndex)
                 .coerceIn(0, (items.size - 1).coerceAtLeast(0))
             val oldState = _uiState.value
+            // 相邻章 Ready 不会改变 session.chapterIndex，不能只依赖上面的切章门闩。
+            // 在异步 refreshSource 返回后复核手势状态，避免拖动中整章前插使 LazyColumn 丢锚点。
+            if (shouldDeferMangaPageReplacement(pagerScrollInProgress, oldState.pages, items)) {
+                deferredReadySession = session
+                return@launch
+            }
             val shouldPosition = shouldForceMangaChapterPosition(
                 hasPages = oldState.pages.isNotEmpty(),
                 isLoading = oldState.isLoading,
@@ -610,8 +676,23 @@ class MangaReaderViewModel(
             val keyPreserved =
                 oldCurrentItem?.let { old -> items.any { it.key == old.key } } == true
             val targetIndex = anchoredIndex ?: safePosition
-            val positionChanged = shouldPosition || anchoredIndex == null || !keyPreserved ||
-                    oldState.currentItemIndex != targetIndex
+            val needsPositionScroll =
+                mangaNeedsPositionScroll(shouldPosition, anchoredIndex != null, keyPreserved)
+            val chapterChanged = oldState.chapterIndex != session.chapterIndex
+            val positionChanged =
+                needsPositionScroll || oldState.currentItemIndex != targetIndex || chapterChanged
+            val pendingScroll = oldState.scrollRequest?.rebase(oldState.pages, items)
+            val targetPage = items.getOrNull(targetIndex) as? MangaReaderItemUi.Page
+            val resolvedCurrentPage = when {
+                positionChanged -> session.pageIndex
+                targetPage != null -> targetPage.pageIndex
+                else -> oldState.currentPage
+            }
+            val resolvedPageCount = when {
+                positionChanged -> current.chapter.pages.size
+                targetPage != null -> targetPage.pageCount
+                else -> oldState.pageCount
+            }
             _uiState.update { old ->
                 old.copy(
                     bookName = book.name,
@@ -627,13 +708,13 @@ class MangaReaderViewModel(
                     sourceCustomButtonAvailable = sourceCustomButtonAvailable,
                     inBookshelf = book.inBookshelf,
                     pages = items,
-                    navigationId = if (old.pages.map { it.key } != items.map { it.key }) {
+                    navigationId = if (mangaPageKeysChanged(old.pages, items)) {
                         System.nanoTime()
                     } else old.navigationId,
                     currentItemIndex = targetIndex,
                     footerItemIndex = null,
-                    currentPage = if (positionChanged) session.pageIndex else old.currentPage,
-                    pageCount = if (positionChanged) current.chapter.pages.size else old.pageCount,
+                    currentPage = resolvedCurrentPage,
+                    pageCount = resolvedPageCount,
                     chapterIndex = session.chapterIndex,
                     chapterCount = session.chapterCount,
                     cacheAvailable = !book.isLocal,
@@ -642,13 +723,14 @@ class MangaReaderViewModel(
                     pendingChapterIndex = null,
                     errorMessage = null,
                     settings = readSettings(latestMangaSettings),
-                    scrollRequest = if (positionChanged) {
+                    scrollRequest = pendingScroll
+                        ?: if (needsPositionScroll || oldState.scrollRequest != null) {
                         MangaScrollRequest(
                             id = System.nanoTime(),
                             itemIndex = targetIndex,
                             animated = false,
                         )
-                    } else old.scrollRequest,
+                        } else null,
                 )
             }
             if (positionChanged && pendingExplicitChapterIndex != session.chapterIndex) {
@@ -671,6 +753,7 @@ class MangaReaderViewModel(
             it.copy(
                 isLoading = true,
                 errorMessage = null,
+                canReselectBookDirectory = false,
                 pages = persistentListOf(),
                 currentItemIndex = 0,
                 scrollRequest = null,
@@ -678,9 +761,13 @@ class MangaReaderViewModel(
         }
     }
 
-    fun showError(message: String) {
+    fun showError(message: String, canReselectBookDirectory: Boolean = false) {
         _uiState.update {
-            it.copy(isLoading = false, errorMessage = MangaReaderText.Dynamic(message))
+            it.copy(
+                isLoading = false,
+                errorMessage = MangaReaderText.Dynamic(message),
+                canReselectBookDirectory = canReselectBookDirectory,
+            )
         }
     }
 
@@ -722,7 +809,6 @@ class MangaReaderViewModel(
 
     override fun onCleared() {
         readerSession.close()
-        super.onCleared()
     }
 
     private fun executeSession(command: MangaSessionCommand) {
@@ -739,6 +825,10 @@ class MangaReaderViewModel(
         )
     }
 
+    /**
+     * 只更新菜单状态。宿主的系统栏显隐由 `MangaReaderRouteScreen` 从 `menuVisible` / 弹层状态推导，
+     * ViewModel 不再直接下发系统栏命令，避免两个来源互相覆盖。
+     */
     private fun setMenuVisible(visible: Boolean) {
         _uiState.update {
             it.copy(
@@ -746,7 +836,6 @@ class MangaReaderViewModel(
                 settingsCategory = if (visible) it.settingsCategory else null,
             )
         }
-        _effects.tryEmit(MangaReaderEffect.SetSystemBarsVisible(visible))
     }
 
     private fun openSettings(category: MangaReaderSettingsCategory) {
@@ -867,8 +956,11 @@ class MangaReaderViewModel(
             MangaReaderSettingKey.DISABLE_CLICK_SCROLL -> updateMangaPreference { it.copy(disableClickScroll = enabled) }
             MangaReaderSettingKey.LONG_PRESS -> updateMangaPreference { it.copy(longClick = enabled) }
             MangaReaderSettingKey.PRE_DOWNLOAD -> updateMangaPreference { it.copy(preDownloadNum = value) }
-            MangaReaderSettingKey.CHAPTER_PREFETCH -> updateMangaPreference {
-                it.copy(chapterPrefetchCount = value)
+            MangaReaderSettingKey.CHAPTER_PREFETCH -> viewModelScope.launch {
+                readSettingsGateway.update { it.copy(preDownloadNum = value.coerceIn(0, 100)) }
+            }
+            MangaReaderSettingKey.CHAPTER_PREFETCH_PREV -> viewModelScope.launch {
+                readSettingsGateway.update { it.copy(preDownloadNumPrev = value.coerceIn(0, 100)) }
             }
             MangaReaderSettingKey.AUTO_OFFLINE_CACHE -> updateMangaPreference {
                 it.copy(autoOfflineCache = enabled)
@@ -1049,10 +1141,11 @@ class MangaReaderViewModel(
         val companion = sheet.companionPageKey?.let(::pageForKey)
         val pages = if (sheet.companionBeforePage) listOfNotNull(companion, selected)
         else listOfNotNull(selected, companion)
-        val urls = when (action) {
-            MangaPageAction.SAVE_SPREAD, MangaPageAction.SHARE_SPREAD, MangaPageAction.COPY_SPREAD -> pages.map { it.imageUrl }
-            else -> listOf(selected.imageUrl)
+        val targetPages = when (action) {
+            MangaPageAction.SAVE_SPREAD, MangaPageAction.SHARE_SPREAD, MangaPageAction.COPY_SPREAD -> pages
+            else -> listOf(selected)
         }
+        val sources = targetPages.map { MangaImageSource(it.imageUrl, it.chapterSubject) }
         _uiState.update { it.copy(activeSheet = null) }
         launchAction(
             successMessageRes = when (action) {
@@ -1060,18 +1153,23 @@ class MangaReaderViewModel(
                 MangaPageAction.SET_COVER -> R.string.manga_reader_cover_set
                 else -> null
             },
-            failureMessageRes = R.string.manga_reader_action_failed,
+            failureMessageRes = when (action) {
+                MangaPageAction.SAVE, MangaPageAction.SAVE_SPREAD -> R.string.manga_reader_save_failed
+                else -> R.string.manga_reader_action_failed
+            },
         ) {
             val book = requireNotNull(readerSession.state.value.book)
             when (action) {
-                MangaPageAction.SAVE, MangaPageAction.SAVE_SPREAD -> check(
-                    actionRepository.saveImages(urls, book.bookUrl, book.sourceOrigin)
+                MangaPageAction.SAVE, MangaPageAction.SAVE_SPREAD -> actionRepository.saveImages(
+                    sources,
+                    book.bookUrl,
+                    book.sourceOrigin,
                 )
 
                 MangaPageAction.SHARE, MangaPageAction.SHARE_SPREAD -> _effects.tryEmit(
                     MangaReaderEffect.ShareImage(
                         actionRepository.prepareImageFile(
-                            urls,
+                            sources,
                             book.bookUrl,
                             book.sourceOrigin
                         ).path
@@ -1081,7 +1179,7 @@ class MangaReaderViewModel(
                 MangaPageAction.COPY, MangaPageAction.COPY_SPREAD -> _effects.tryEmit(
                     MangaReaderEffect.CopyImage(
                         actionRepository.prepareImageFile(
-                            urls,
+                            sources,
                             book.bookUrl,
                             book.sourceOrigin
                         ).path
@@ -1090,7 +1188,8 @@ class MangaReaderViewModel(
 
                 MangaPageAction.SET_COVER -> actionRepository.setBookCover(
                     book.bookUrl,
-                    selected.imageUrl
+                    selected.imageUrl,
+                    selected.chapterSubject,
                 )
             }
         }
@@ -1129,7 +1228,7 @@ class MangaReaderViewModel(
             state.copy(
                 chapterName = title,
                 chapterIndex = chapterIndex,
-                currentPage = pageIndex.coerceAtLeast(0),
+                currentPage = if (pageIndex == Int.MAX_VALUE) 0 else pageIndex.coerceAtLeast(0),
                 pageCount = 0,
                 pages = persistentListOf(
                     mangaChapterLoadingItem(
@@ -1150,7 +1249,14 @@ class MangaReaderViewModel(
     }
 
     private fun openRelativeChapter(direction: Int) {
-        openChapter(readerSession.state.value.chapterIndex + direction, pageIndex = 0)
+        val targetChapter = readerSession.state.value.chapterIndex + direction
+        val targetPage = if (direction < 0) {
+            (readerSession.state.value.previousChapter as? MangaChapterState.Ready)?.chapter?.pages?.lastIndex
+                ?: Int.MAX_VALUE
+        } else {
+            0
+        }
+        openChapter(targetChapter, pageIndex = targetPage)
     }
 
     private fun requestPageStep(direction: Int) {
@@ -1327,6 +1433,7 @@ class MangaReaderViewModel(
                 pages = state.pages.mapIndexed { itemIndex, item ->
                     if (itemIndex == index) page.copy(
                         loadState = MangaPageLoadState.Queued,
+                        sourceReady = false,
                         retryRevision = page.retryRevision + 1,
                     ) else item
                 }.toImmutableList(),
@@ -1344,6 +1451,7 @@ class MangaReaderViewModel(
                     item.loadState is MangaPageLoadState.Failed
                 ) item.copy(
                     loadState = MangaPageLoadState.Queued,
+                    sourceReady = false,
                     retryRevision = item.retryRevision + 1
                 )
                 else item
@@ -1375,7 +1483,8 @@ class MangaReaderViewModel(
         disableClickScroll = settings.disableClickScroll,
             longPressEnabled = settings.longClick,
             preDownloadCount = settings.preDownloadNum,
-            chapterPrefetchCount = settings.chapterPrefetchCount,
+            chapterPrefetchCount = readSettingsGateway.currentSettings.preDownloadNum,
+            previousChapterPrefetchCount = readSettingsGateway.currentSettings.preDownloadNumPrev,
             autoOfflineCache = settings.autoOfflineCache,
             autoReadSpeed = settings.autoPageSpeed,
         volumeKeyPage = settings.volumeKeyPage,
