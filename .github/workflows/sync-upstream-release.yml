@@ -2,10 +2,10 @@ name: Sync Upstream Release
 
 # Poll HapeLee/legado-with-MD3 for new Release or Prerelease publications.
 # GitHub's `release` event only fires for the current repository, so upstream
-# releases are detected by polling the public Releases API every 15 minutes.
+# releases are detected by polling the public Releases API once a day (02:00 UTC / 10:00 Beijing).
 on:
   schedule:
-    - cron: '*/15 * * * *'
+    - cron: '0 2 * * *'
   workflow_dispatch:
     inputs:
       upstream_tag:
