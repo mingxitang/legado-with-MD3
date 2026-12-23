@@ -75,23 +75,6 @@ def customize_package_and_updates() -> None:
     gs_path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def customize_label() -> None:
-    mapping = {
-        "values/strings.xml": "Legado Fork",
-        "values-zh-rCN/strings.xml": "阅读 Fork",
-        "values-zh-rHK/strings.xml": "閱讀 Fork",
-        "values-zh-rTW/strings.xml": "閱讀 Fork",
-    }
-    for rel, label in mapping.items():
-        p = ROOT / "app/src/main/res" / rel
-        if p.is_file():
-            text = p.read_text(encoding="utf-8")
-            if "Fork" not in text.split('name="app_name"', 1)[-1].split("</string>", 1)[0]:
-                p.write_text(
-                    replace_regex(text, r'(<string name="app_name">)[^<]*(</string>)', rf'\g<1>{label}\2', f"app_name {rel}"),
-                    encoding="utf-8",
-                )
-
 
 def customize_icons() -> None:
     # Main application icon (legacy + adaptive).
@@ -147,10 +130,9 @@ def customize_icons() -> None:
 
 def main() -> None:
     customize_package_and_updates()
-    customize_label()
     customize_icons()
     MARKER.write_text("fork-package=io.legato.kazusa.fork\nicon=fandeng\n", encoding="utf-8")
-    print("[fork-custom] applied applicationId=io.legato.kazusa.fork, label, update feed and icon")
+    print("[fork-custom] applied applicationId=io.legato.kazusa.fork, update feed and icon")
 
 
 if __name__ == "__main__":

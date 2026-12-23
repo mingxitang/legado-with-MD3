@@ -65,9 +65,9 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets >/dev/null 2>&1; then
             existing=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
             is_draft_local=$(jq -r .isDraft <<< "$existing")
-            apk_count=$(jq '[.assets[] | select(.name | endswith(".apk"))] | length' <<< "$existing")
-            if [[ "$is_draft_local" == "false" && "$apk_count" -ge 6 ]]; then
-              echo "::notice::Release $tag 已存在（$apk_count 个 APK），跳过重复构建"
+            has_all_core=$(jq --arg t "$tag" '["legado-" + $t + "-core-universal.apk","legado-" + $t + "-core-arm64-v8a.apk","legado-" + $t + "-core-armeabi-v7a.apk"] as $req | [.assets[].name] as $have | all($req[]; . as $r | $have | index($r) != null)' <<< "$existing")
+            if [[ "$is_draft_local" == "false" && "$has_all_core" == "true" ]]; then
+              echo "::notice::Release $tag 已存在且包含全部 3 个 core APK，跳过重复构建"
               exit 0
             fi
           fi
@@ -82,7 +82,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        product: [appCore, appComic]
+        product: [appCore]
         type: [release]
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -213,7 +213,6 @@ jobs:
           find "$APK_DIR" -maxdepth 1 -name '*.apk' -print
           tag="$UPSTREAM_TAG"
           short="core"
-          [[ "$product" == "appComic" ]] && short="comic"
 
           uni=$(find "$APK_DIR" -maxdepth 1 -name '*universal*.apk' | head -n 1)
           a64=$(find "$APK_DIR" -maxdepth 1 -name '*arm64-v8a*.apk' ! -name '*universal*' | head -n 1)
@@ -261,6 +260,8 @@ jobs:
 
       - name: Organize release files
         shell: bash
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
@@ -274,7 +275,10 @@ jobs:
           echo "=== release files ==="
           ls -lh artifacts
           count=$(find artifacts -maxdepth 1 -name 'legado-*.apk' | wc -l)
-          [[ "$count" -eq 6 ]] || { echo "::error::期望 6 个 APK，实际 $count"; exit 1; }
+          [[ "$count" -eq 3 ]] || { echo "::error::期望 3 个 core APK，实际 $count"; exit 1; }
+          for abi in universal arm64-v8a armeabi-v7a; do
+            [[ -f "artifacts/legado-${TAG}-core-${abi}.apk" ]] || { echo "::error::缺少 legado-${TAG}-core-${abi}.apk"; exit 1; }
+          done
 
       - name: Point tag to merged fork main
         env:
@@ -298,7 +302,7 @@ jobs:
           {
             echo "body<<EOF"
             echo "> 同步自上游 [${TAG}](https://github.com/HapeLee/legado-with-MD3/releases/tag/${TAG})。"
-            echo "> 包名 \`io.legato.kazusa.fork\`（可与上游 \`io.legato.kazusa\` 共存安装），应用名「阅读 Fork」，默认图标为自定义图标。"
+            echo "> 包名 \`io.legato.kazusa.fork\`（可与上游 \`io.legato.kazusa\` 共存安装），应用名保持「阅读」，默认图标为自定义图标，仅构建 core 基础版。"
             echo "> 使用独立 Fork 签名密钥；若曾安装过上游或其他签名版本，首次安装需先卸载（注意先备份阅读数据），之后可直接覆盖升级。"
             echo ""
             echo "$up_body"
@@ -313,10 +317,12 @@ jobs:
           BODY: ${{ steps.notes.outputs.body }}
         run: |
           set -euo pipefail
+          REL_TITLE="Release $TAG"
+          [[ "$IS_PRE" == "true" ]] && REL_TITLE="Pre-release $TAG"
           if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo false)" == "true" ]]; then
             gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
           fi
-          args=(--repo "$GITHUB_REPOSITORY" --title "阅读 Fork $TAG" --notes "$BODY" --draft --verify-tag --latest=false)
+          args=(--repo "$GITHUB_REPOSITORY" --title "$REL_TITLE" --notes "$BODY" --draft --verify-tag --latest=false)
           if [[ "$IS_PRE" == "true" ]]; then
             args+=(--prerelease)
           fi
