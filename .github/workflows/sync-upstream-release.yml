@@ -1,0 +1,138 @@
+name: Sync Upstream Release
+
+# Poll HapeLee/legado-with-MD3 for new Release or Prerelease publications.
+# GitHub's `release` event only fires for the current repository, so upstream
+# releases are detected by polling the public Releases API every 15 minutes.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '指定同步的上游 tag（留空则自动取上游最新且尚未同步的 release/prerelease）'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: sync-upstream-release
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Find next upstream release to sync
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.upstream_tag }}
+        run: |
+          set -euo pipefail
+          upstream="HapeLee/legado-with-MD3"
+          latest_info=$(gh api "repos/$upstream/releases?per_page=10" | jq '[.[] | select(.draft == false)] | sort_by(.published_at) | .[0]')
+          [[ -n "$latest_info" && "$latest_info" != "null" ]] || { echo "上游暂无 Release"; echo "tag=" >> "$GITHUB_OUTPUT"; exit 0; }
+          echo "上游最新非草稿 Release/Prerelease: $(jq -r '.tag_name' <<< "$latest_info")"
+
+          if [[ -z "$REQUESTED_TAG" ]]; then
+            running=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/fork-release.yml/runs?per_page=20" \
+              --jq '[.workflow_runs[] | select(.status != "completed")] | length')
+            if [[ "$running" -gt 0 ]]; then
+              echo "已有 $running 个 Fork Build & Publish 正在运行/排队，本轮跳过。"
+              echo "tag=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          target=$(jq -r .tag_name <<< "$latest_info")
+          if [[ -n "$REQUESTED_TAG" ]]; then
+            target="$REQUESTED_TAG"
+          fi
+
+          if gh release view "$target" --repo "$GITHUB_REPOSITORY" --json isDraft,assets >/dev/null 2>&1; then
+            meta=$(gh release view "$target" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
+            draft=$(jq -r .isDraft <<< "$meta")
+            apks=$(jq '[.assets[] | select(.name | endswith(".apk"))] | length' <<< "$meta")
+            if [[ "$draft" == "false" && "$apks" -ge 6 ]]; then
+              echo "$target 已发布且包含 $apks 个 APK，无需重复同步。"
+              echo "tag=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          info=$(gh api "repos/$upstream/releases/tags/$target")
+          pre=$(jq -r .prerelease <<< "$info")
+          {
+            echo "tag=$(jq -r .tag_name <<< "$info")"
+            echo "prerelease=$pre"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Merge upstream tag into main and dispatch build
+        if: steps.find.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.find.outputs.tag }}
+          IS_PRE: ${{ steps.find.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/HapeLee/legado-with-MD3.git 2>/dev/null || true
+          git fetch --no-tags upstream "refs/tags/$TAG"
+          upstream_sha=$(git rev-parse FETCH_HEAD^{commit})
+          echo "上游 $TAG commit: $upstream_sha"
+
+          mkdir -p "$RUNNER_TEMP/fork-owned/scripts" "$RUNNER_TEMP/fork-owned/.github/workflows"
+          cp -a .fork "$RUNNER_TEMP/fork-owned/"
+          cp scripts/apply-fork-customizations.py "$RUNNER_TEMP/fork-owned/scripts/"
+          cp .github/workflows/fork-release.yml .github/workflows/sync-upstream-release.yml \
+             "$RUNNER_TEMP/fork-owned/.github/workflows/"
+
+          set +e
+          git merge --no-ff --no-commit "$upstream_sha"
+          merge_rc=$?
+          set -e
+          if [[ $merge_rc -ne 0 ]]; then
+            echo "Merge reported conflicts; resolving non-fork files in favor of upstream..."
+            while IFS= read -r f; do
+              [[ -z "$f" ]] && continue
+              case "$f" in
+                .github/workflows/fork-release.yml|.github/workflows/sync-upstream-release.yml|scripts/apply-fork-customizations.py|.fork/*)
+                  ;;
+                *)
+                  if git checkout --theirs -- "$f" 2>/dev/null; then
+                    git add -- "$f"
+                  else
+                    git checkout --ours -- "$f" 2>/dev/null && git add -- "$f" || git rm -f -- "$f"
+                  fi
+                  ;;
+              esac
+            done < <(git diff --name-only --diff-filter=U)
+          fi
+
+          rm -rf .fork scripts/apply-fork-customizations.py
+          cp -a "$RUNNER_TEMP/fork-owned/.fork" .fork
+          mkdir -p scripts
+          cp "$RUNNER_TEMP/fork-owned/scripts/apply-fork-customizations.py" scripts/
+          cp "$RUNNER_TEMP/fork-owned/.github/workflows/"*.yml .github/workflows/
+
+          python3 scripts/apply-fork-customizations.py
+          git add -A
+          git commit -m "merge: sync upstream $TAG into fork (package io.legato.kazusa.fork)" || echo "No new commit needed"
+          git push origin HEAD:main
+
+          gh workflow run fork-release.yml --repo "$GITHUB_REPOSITORY" --ref main \
+            -f "upstream_tag=$TAG" \
+            -f "upstream_sha=$upstream_sha" \
+            -f "prerelease=$IS_PRE"
+          echo "已触发 Fork Build & Publish: $TAG (prerelease=$IS_PRE)" >> "$GITHUB_STEP_SUMMARY"

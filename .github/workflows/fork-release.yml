@@ -1,0 +1,367 @@
+name: Fork Build & Publish
+
+# Build a specific upstream release tag (release or prerelease) with fork
+# customizations (coexist package io.legato.kazusa.fork, custom icon, own update
+# feed) and publish to this repository's Releases.
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_tag:
+        description: '上游 Release tag，例如 3.26.34 或 3.26.16-beta.51'
+        required: true
+        type: string
+      upstream_sha:
+        description: '上游 tag 对应的 commit SHA（可选，留空自动解析）'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: '是否标记为 GitHub Pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-release-publish
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      sha: ${{ steps.resolve.outputs.sha }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+    steps:
+      - name: Resolve upstream release
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.upstream_tag }}
+          INPUT_SHA: ${{ inputs.upstream_sha }}
+          INPUT_PRE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          [[ "$INPUT_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::非法 tag: $INPUT_TAG"; exit 1; }
+          info=$(gh api "repos/HapeLee/legado-with-MD3/releases/tags/$INPUT_TAG")
+          tag=$(jq -r .tag_name <<< "$info")
+          is_draft=$(jq -r .draft <<< "$info")
+          is_pre=$(jq -r .prerelease <<< "$info")
+          [[ "$is_draft" == "false" ]] || { echo "::error::上游 $tag 仍是草稿 Release"; exit 1; }
+          if [[ -n "$INPUT_SHA" ]]; then
+            pre="$INPUT_PRE"
+          else
+            pre="$is_pre"
+          fi
+
+          sha=$(git ls-remote https://github.com/HapeLee/legado-with-MD3.git "refs/tags/$tag" | awk '{print $1}')
+          peeled=$(git ls-remote https://github.com/HapeLee/legado-with-MD3.git "refs/tags/$tag^{}" | awk '{print $1}')
+          [[ -n "$peeled" ]] && sha="$peeled"
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::无法解析上游 tag SHA"; exit 1; }
+
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets >/dev/null 2>&1; then
+            existing=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
+            is_draft_local=$(jq -r .isDraft <<< "$existing")
+            apk_count=$(jq '[.assets[] | select(.name | endswith(".apk"))] | length' <<< "$existing")
+            if [[ "$is_draft_local" == "false" && "$apk_count" -ge 6 ]]; then
+              echo "::notice::Release $tag 已存在（$apk_count 个 APK），跳过重复构建"
+              exit 0
+            fi
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate
+    if: needs.validate.outputs.tag != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        product: [appCore, appComic]
+        type: [release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      product: ${{ matrix.product }}
+      type: ${{ matrix.type }}
+      APP_VERSION_NAME: ${{ needs.validate.outputs.tag }}
+
+    steps:
+      - name: Checkout upstream release tag
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.validate.outputs.sha }}
+          fetch-depth: 0
+          submodules: true
+
+      - name: Overlay fork customization assets from main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --depth 1 origin main:refs/remotes/fork/main
+          rm -rf .fork scripts/apply-fork-customizations.py
+          git checkout refs/remotes/fork/main -- .fork scripts/apply-fork-customizations.py
+          python3 scripts/apply-fork-customizations.py
+          grep -n 'applicationId = "io.legato.kazusa.fork"' app/build.gradle.kts
+
+      - name: Compute commit count for versionCode
+        id: ver
+        run: echo "commit_count=$(git rev-list --count HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare pinned UI forks
+        uses: ./.github/actions/prepare-ui-forks
+
+      - name: Clear 18PlusList.txt
+        run: echo "" > "$GITHUB_WORKSPACE/app/src/main/assets/18PlusList.txt"
+
+      - name: Release APK Sign (fork keystore)
+        shell: bash
+        env:
+          FORK_SIGNING_KEY: ${{ secrets.FORK_SIGNING_KEY }}
+          FORK_STORE_PASSWORD: ${{ secrets.FORK_KEYSTORE_PASSWORD }}
+          FORK_KEY_ALIAS: ${{ secrets.FORK_KEY_ALIAS }}
+          FORK_KEY_PASSWORD: ${{ secrets.FORK_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "$FORK_SIGNING_KEY" ]] || { echo "::error::缺少 Secret FORK_SIGNING_KEY"; exit 1; }
+          echo "$FORK_SIGNING_KEY" | base64 -d > "$GITHUB_WORKSPACE/app/fork-release-key.jks"
+          {
+            echo ""
+            echo "RELEASE_STORE_FILE=fork-release-key.jks"
+            echo "RELEASE_STORE_PASSWORD=$FORK_STORE_PASSWORD"
+            echo "RELEASE_KEY_ALIAS=$FORK_KEY_ALIAS"
+            echo "RELEASE_KEY_PASSWORD=$FORK_KEY_PASSWORD"
+          } >> "$GITHUB_WORKSPACE/gradle.properties"
+
+      - name: Remove Aliyun mirrors (unreliable in CI)
+        run: sed -i '/maven.aliyun.com/d' settings.gradle
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+          run_install: false
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: ${{ runner.os }}-pnpm-store-${{ hashFiles('modules/web/pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-pnpm-store-
+
+      - name: Build Web
+        working-directory: modules/web
+        run: |
+          pnpm install
+          pnpm build
+
+      - name: Sync web build into app assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf app/src/main/assets/web/vue
+          cp -a modules/web/dist app/src/main/assets/web/vue
+          test -f app/src/main/assets/web/vue/index.html
+
+      - name: Build With Gradle
+        shell: bash
+        env:
+          COMMIT_NUMBER: ${{ steps.ver.outputs.commit_count }}
+        run: |
+          set -euo pipefail
+          PRODUCT_CAP=$(echo "$product" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')
+          TYPE_CAP=$(echo "$type" | awk '{print toupper(substr($0,1,1)) substr($0,2)}')
+          chmod +x gradlew
+          if [[ -f scripts/run-gradle-with-retry.sh ]]; then
+            bash scripts/run-gradle-with-retry.sh ./gradlew "assemble${PRODUCT_CAP}${TYPE_CAP}" --no-configuration-cache
+          else
+            ./gradlew "assemble${PRODUCT_CAP}${TYPE_CAP}" --no-configuration-cache
+          fi
+
+      - name: Collect APKs and mapping
+        shell: bash
+        env:
+          UPSTREAM_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          APK_DIR="app/build/outputs/apk/$product/$type"
+          find "$APK_DIR" -maxdepth 1 -name '*.apk' -print
+          tag="$UPSTREAM_TAG"
+          short="core"
+          [[ "$product" == "appComic" ]] && short="comic"
+
+          uni=$(find "$APK_DIR" -maxdepth 1 -name '*universal*.apk' | head -n 1)
+          a64=$(find "$APK_DIR" -maxdepth 1 -name '*arm64-v8a*.apk' ! -name '*universal*' | head -n 1)
+          a32=$(find "$APK_DIR" -maxdepth 1 -name '*armeabi-v7a*.apk' ! -name '*universal*' | head -n 1)
+          [[ -f "$uni" && -f "$a64" && -f "$a32" ]] || { echo "::error::APK 产物不全"; ls -la "$APK_DIR"; exit 1; }
+
+          cp "$uni" "out/legado-${tag}-${short}-universal.apk"
+          cp "$a64" "out/legado-${tag}-${short}-arm64-v8a.apk"
+          cp "$a32" "out/legado-${tag}-${short}-armeabi-v7a.apk"
+
+          mdir="app/build/outputs/mapping/${product}Release"
+          if [[ -f "$mdir/mapping.txt" ]]; then
+            cp "$mdir/mapping.txt" "out/mapping-${short}.txt"
+          else
+            m=$(find app/build/outputs/mapping -name mapping.txt | head -n 1 || true)
+            [[ -z "$m" ]] || cp "$m" "out/mapping-${short}.txt"
+          fi
+          ls -lh out
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: fork-apk-${{ matrix.product }}
+          path: out/*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [validate, build]
+    if: needs.validate.outputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout main for scripts
+        uses: actions/checkout@v5
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download build outputs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: fork-apk-*
+          path: downloads
+          merge-multiple: false
+
+      - name: Organize release files
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          for d in downloads/fork-apk-*; do
+            [[ -d "$d" ]] || continue
+            cp "$d"/*.apk artifacts/
+            for m in "$d"/mapping-*.txt; do
+              [[ -f "$m" ]] && cp "$m" artifacts/
+            done
+          done
+          echo "=== release files ==="
+          ls -lh artifacts
+          count=$(find artifacts -maxdepth 1 -name 'legado-*.apk' | wc -l)
+          [[ "$count" -eq 6 ]] || { echo "::error::期望 6 个 APK，实际 $count"; exit 1; }
+
+      - name: Point tag to merged fork main
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f "$TAG" HEAD
+          git push -f origin "refs/tags/$TAG"
+
+      - name: Fetch upstream release notes
+        id: notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          up_body=$(gh api "repos/HapeLee/legado-with-MD3/releases/tags/$TAG" --jq '.body // ""')
+          {
+            echo "body<<EOF"
+            echo "> 同步自上游 [${TAG}](https://github.com/HapeLee/legado-with-MD3/releases/tag/${TAG})。"
+            echo "> 包名 \`io.legato.kazusa.fork\`（可与上游 \`io.legato.kazusa\` 共存安装），应用名「阅读 Fork」，默认图标为自定义图标。"
+            echo "> 使用独立 Fork 签名密钥；若曾安装过上游或其他签名版本，首次安装需先卸载（注意先备份阅读数据），之后可直接覆盖升级。"
+            echo ""
+            echo "$up_body"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create draft GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRE: ${{ needs.validate.outputs.prerelease }}
+          BODY: ${{ steps.notes.outputs.body }}
+        run: |
+          set -euo pipefail
+          if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo false)" == "true" ]]; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
+          fi
+          args=(--repo "$GITHUB_REPOSITORY" --title "阅读 Fork $TAG" --notes "$BODY" --draft --verify-tag --latest=false)
+          if [[ "$IS_PRE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          mapfile -t files < <(find artifacts -maxdepth 1 \( -name '*.apk' -o -name 'mapping-*.txt' \) | sort)
+          gh release create "$TAG" "${args[@]}" "${files[@]}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          edit_args=(--repo "$GITHUB_REPOSITORY" --draft=false --latest=false)
+          if [[ "$IS_PRE" == "true" ]]; then
+            edit_args+=(--prerelease)
+          else
+            edit_args+=(--prerelease=false --latest)
+          fi
+          gh release edit "$TAG" "${edit_args[@]}"
+
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets')
+          while read -r id ct name; do
+            [[ -z "$id" ]] && continue
+            if [[ "$ct" != "application/vnd.android.package-archive" ]]; then
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/assets/$id" -f content_type="application/vnd.android.package-archive" >/dev/null
+              echo "patched content_type: $name"
+            fi
+          done < <(jq -r '.[] | select(.name | endswith(".apk")) | "\(.id) \(.content_type) \(.name)"' <<< "$assets")
+
+      - name: Publish in-app update manifest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if [[ "$IS_PRE" == "true" ]]; then CHANNEL="beta"; else CHANNEL="official"; fi
+          if [[ -f .github/scripts/publish-update-manifest.sh ]]; then
+            bash .github/scripts/publish-update-manifest.sh "$CHANNEL" "$TAG"
+          else
+            echo "publish-update-manifest.sh not found; skipping manifest"
+          fi
+
+      - name: Summary
+        run: |
+          echo "### 已发布 \`${{ needs.validate.outputs.tag }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Release: https://github.com/${{ github.repository }}/releases/tag/${{ needs.validate.outputs.tag }}" >> "$GITHUB_STEP_SUMMARY"

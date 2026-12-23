@@ -51,7 +51,7 @@
             android:enabled="false"
             android:configChanges="locale|layoutDirection|uiMode|screenLayout"
             android:exported="true"
-            android:icon="@mipmap/launcherw">
+            android:icon="@mipmap/ic_launcher">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
