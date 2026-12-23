@@ -62,9 +62,9 @@ jobs:
           if gh release view "$target" --repo "$GITHUB_REPOSITORY" --json isDraft,assets >/dev/null 2>&1; then
             meta=$(gh release view "$target" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
             draft=$(jq -r .isDraft <<< "$meta")
-            has_all_core=$(jq --arg t "$target" '["legado-" + $t + "-core-universal.apk","legado-" + $t + "-core-arm64-v8a.apk","legado-" + $t + "-core-armeabi-v7a.apk"] as $req | [.assets[].name] as $have | all($req[]; . as $r | $have | index($r) != null)' <<< "$meta")
-            if [[ "$draft" == "false" && "$has_all_core" == "true" ]]; then
-              echo "$target 已发布且包含全部 3 个 core APK，无需重复同步。"
+            has_arm64=$(jq --arg t "$target" '["legado-" + $t + "-core-arm64-v8a.apk"] as $req | [.assets[].name] as $have | all($req[]; . as $r | $have | index($r) != null)' <<< "$meta")
+            if [[ "$draft" == "false" && "$has_arm64" == "true" ]]; then
+              echo "$target 已发布且包含 arm64-v8a APK，无需重复同步。"
               echo "tag=" >> "$GITHUB_OUTPUT"
               exit 0
             fi

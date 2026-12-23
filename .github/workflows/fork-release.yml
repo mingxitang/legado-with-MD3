@@ -65,9 +65,9 @@ jobs:
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets >/dev/null 2>&1; then
             existing=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
             is_draft_local=$(jq -r .isDraft <<< "$existing")
-            has_all_core=$(jq --arg t "$tag" '["legado-" + $t + "-core-universal.apk","legado-" + $t + "-core-arm64-v8a.apk","legado-" + $t + "-core-armeabi-v7a.apk"] as $req | [.assets[].name] as $have | all($req[]; . as $r | $have | index($r) != null)' <<< "$existing")
-            if [[ "$is_draft_local" == "false" && "$has_all_core" == "true" ]]; then
-              echo "::notice::Release $tag 已存在且包含全部 3 个 core APK，跳过重复构建"
+            has_arm64=$(jq --arg t "$tag" '["legado-" + $t + "-core-arm64-v8a.apk"] as $req | [.assets[].name] as $have | all($req[]; . as $r | $have | index($r) != null)' <<< "$existing")
+            if [[ "$is_draft_local" == "false" && "$has_arm64" == "true" ]]; then
+              echo "::notice::Release $tag 已存在且包含 arm64-v8a APK，跳过重复构建"
               exit 0
             fi
           fi
@@ -202,7 +202,7 @@ jobs:
             ./gradlew "assemble${PRODUCT_CAP}${TYPE_CAP}" --no-configuration-cache
           fi
 
-      - name: Collect APKs and mapping
+      - name: Collect arm64-v8a APK and mapping
         shell: bash
         env:
           UPSTREAM_TAG: ${{ needs.validate.outputs.tag }}
@@ -212,23 +212,18 @@ jobs:
           APK_DIR="app/build/outputs/apk/$product/$type"
           find "$APK_DIR" -maxdepth 1 -name '*.apk' -print
           tag="$UPSTREAM_TAG"
-          short="core"
 
-          uni=$(find "$APK_DIR" -maxdepth 1 -name '*universal*.apk' | head -n 1)
+          # Only arm64-v8a (exclude universal which also bundles arm64-v8a).
           a64=$(find "$APK_DIR" -maxdepth 1 -name '*arm64-v8a*.apk' ! -name '*universal*' | head -n 1)
-          a32=$(find "$APK_DIR" -maxdepth 1 -name '*armeabi-v7a*.apk' ! -name '*universal*' | head -n 1)
-          [[ -f "$uni" && -f "$a64" && -f "$a32" ]] || { echo "::error::APK 产物不全"; ls -la "$APK_DIR"; exit 1; }
-
-          cp "$uni" "out/legado-${tag}-${short}-universal.apk"
-          cp "$a64" "out/legado-${tag}-${short}-arm64-v8a.apk"
-          cp "$a32" "out/legado-${tag}-${short}-armeabi-v7a.apk"
+          [[ -f "$a64" ]] || { echo "::error::缺少 arm64-v8a APK 产物"; ls -la "$APK_DIR"; exit 1; }
+          cp "$a64" "out/legado-${tag}-core-arm64-v8a.apk"
 
           mdir="app/build/outputs/mapping/${product}Release"
           if [[ -f "$mdir/mapping.txt" ]]; then
-            cp "$mdir/mapping.txt" "out/mapping-${short}.txt"
+            cp "$mdir/mapping.txt" "out/mapping-core.txt"
           else
             m=$(find app/build/outputs/mapping -name mapping.txt | head -n 1 || true)
-            [[ -z "$m" ]] || cp "$m" "out/mapping-${short}.txt"
+            [[ -z "$m" ]] || cp "$m" "out/mapping-core.txt"
           fi
           ls -lh out
 
@@ -272,13 +267,13 @@ jobs:
               [[ -f "$m" ]] && cp "$m" artifacts/
             done
           done
+          # Keep only the arm64-v8a APK
+          find artifacts -maxdepth 1 -name 'legado-*.apk' ! -name 'legado-*-core-arm64-v8a.apk' -delete
           echo "=== release files ==="
           ls -lh artifacts
           count=$(find artifacts -maxdepth 1 -name 'legado-*.apk' | wc -l)
-          [[ "$count" -eq 3 ]] || { echo "::error::期望 3 个 core APK，实际 $count"; exit 1; }
-          for abi in universal arm64-v8a armeabi-v7a; do
-            [[ -f "artifacts/legado-${TAG}-core-${abi}.apk" ]] || { echo "::error::缺少 legado-${TAG}-core-${abi}.apk"; exit 1; }
-          done
+          [[ "$count" -eq 1 ]] || { echo "::error::期望 1 个 arm64-v8a APK，实际 $count"; exit 1; }
+          [[ -f "artifacts/legado-${TAG}-core-arm64-v8a.apk" ]] || { echo "::error::缺少 legado-${TAG}-core-arm64-v8a.apk"; exit 1; }
 
       - name: Point tag to merged fork main
         env:
@@ -302,7 +297,7 @@ jobs:
           {
             echo "body<<EOF"
             echo "> 同步自上游 [${TAG}](https://github.com/HapeLee/legado-with-MD3/releases/tag/${TAG})。"
-            echo "> 包名 \`io.legato.kazusa.fork\`（可与上游 \`io.legato.kazusa\` 共存安装），应用名保持「阅读」，默认图标为自定义图标，仅构建 core 基础版。"
+            echo "> 包名 \`io.legato.kazusa.fork\`（可与上游 \`io.legato.kazusa\` 共存安装），应用名保持「阅读」，默认图标为自定义图标，仅构建 core 基础版（arm64-v8a）。"
             echo "> 使用独立 Fork 签名密钥；若曾安装过上游或其他签名版本，首次安装需先卸载（注意先备份阅读数据），之后可直接覆盖升级。"
             echo ""
             echo "$up_body"
