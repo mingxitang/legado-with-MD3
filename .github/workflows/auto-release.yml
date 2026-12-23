@@ -1,8 +1,7 @@
 name: Auto Build
 
 on:
-  push:
-    branches:
+  branches:
       - main
     paths:
       - '**'
@@ -10,11 +9,7 @@ on:
       # - '!**.md'
       - '!**/ISSUE_TEMPLATE/**'
       - '!**/modules/web/**'
-  pull_request:
-    paths-ignore:
-      - '**/modules/web/**'
-  workflow_run:
-    workflows: [Build Web]
+  workflows: [Build Web]
     branches: [master]
     types:
       - completed
