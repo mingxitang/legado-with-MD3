@@ -1,49 +1,49 @@
 {
-  "tag_name": "3.26.15",
-  "name": "Release 3.26.15",
-  "body": "### 更新内容\n\n* fix: Miuix亮暗色问题\n* fix: 优化了一下阅读菜单\n* fix: 同步窗口背景色与 Compose 主题背景色，优化背景色更新逻辑\n* fix: 提供旧主题迁移，保存书架卡片日间、夜间背景色\n* fix: sigma的一些特性 @luoyacheng\n* fix: 同步窗口背景色与 Compose 主题背景色\n* 修复: 优化动态配色逻辑，确保缺失图片时回退到种子色\n* 修复: 切换主题时支持无重启更新，优化配置管理\n* [修复] 切换自定义主题不再需要重启\n* fix: 漫画刷新问题\n* Fix accessibility issues and synchronize reading progress (#1790)\n* 修复朗读错误重置，朗读进度强调与实际不同步的问题 (#1787)",
+  "tag_name": "3.26.34",
+  "name": "Release 3.26.34",
+  "body": "> 同步自上游 [3.26.34](https://github.com/HapeLee/legado-with-MD3/releases/tag/3.26.34)。\n> 包名 `io.legato.kazusa.fork`（可与上游 `io.legato.kazusa` 共存安装），应用名保持「阅读」，默认图标为自定义图标，仅构建 core 基础版。\n> 使用独立 Fork 签名密钥；若曾安装过上游或其他签名版本，首次安装需先卸载（注意先备份阅读数据），之后可直接覆盖升级。\n\n### 下载哪个包\n\n- legado-3.26.34-core-*.apk：基础包，不含本地推理运行时；云端 OCR、AI 识图/翻译可用。\n- legado-3.26.34-comic-*.apk：漫画增强版，内置本地 OCR、擦字与气泡检测，体积明显更大。\n- 原 full 版用户：产品标记已从 full 改为 comic，应用内更新不会跨包升级，请手动下载一次 comic 包，之后恢复正常更新。\n\n### 更新内容\n\n* chore: 哇噢\n* fix(webview): 修正底部网页弹窗的顶部安全区留白 (#2711)\n* refactor(eink): 统一电纸书判定并收敛漫画系统栏来源\n* fix(manga,eink): 修复漫画弹窗关闭后状态栏未自动隐藏及电纸书模式 UI 适配问题 (#2709)\n* feat(reader): 将正文搜索改为底部面板\n* fix(book-source): 恢复导入时的已有分组建议\n* fix(ai): 使对话系统提示词配置生效\n* 修复空播放队列时云端 TTS 启动失败 (#2700)\n* feat(cloud-tts): 新增 Breeze TTS 与 Fish Audio 云引擎及多音色预设支持\n* fix: 统一 Web 阅读页键盘跨章翻页 (#2693)\n* feat(cache): 支持书源正文缓存随阅读配色失效 (#2690)\n* fix(read-aloud): 恢复系统媒体控件的上一句和下一句 (#2699)\n* fix(manga): 复用漫画阅读缓存原图并透传长按保存错误 (#2698)\n\n## What's Changed\n* fix(manga): 复用漫画阅读缓存原图并透传长按保存错误 by @entr0pia in https://github.com/HapeLee/legado-with-MD3/pull/2698\n* fix(read-aloud): 恢复系统媒体控件的上一句和下一句 by @lingran7031 in https://github.com/HapeLee/legado-with-MD3/pull/2699\n* feat(cache): 支持书源正文缓存随阅读配色失效 by @Smile-Arc in https://github.com/HapeLee/legado-with-MD3/pull/2690\n* fix: 统一 Web 阅读页键盘跨章翻页 by @linvva in https://github.com/HapeLee/legado-with-MD3/pull/2693\n* feat(cloud-tts): 新增 Breeze TTS 与 Fish Audio 云引擎及多音色预设支持 by @6078HITHEDAY in https://github.com/HapeLee/legado-with-MD3/pull/2695\n* 修复空播放队列时云端 TTS 启动失败 by @mam15mon in https://github.com/HapeLee/legado-with-MD3/pull/2700\n* fix(manga,eink): 修复漫画弹窗关闭后状态栏未自动隐藏及电纸书模式 UI 适配问题 by @entr0pia in https://github.com/HapeLee/legado-with-MD3/pull/2709\n* fix(webview): 修正底部网页弹窗的顶部安全区留白 by @Smile-Arc in https://github.com/HapeLee/legado-with-MD3/pull/2711\n\n## New Contributors\n* @Smile-Arc made their first contribution in https://github.com/HapeLee/legado-with-MD3/pull/2690\n* @6078HITHEDAY made their first contribution in https://github.com/HapeLee/legado-with-MD3/pull/2695\n* @mam15mon made their first contribution in https://github.com/HapeLee/legado-with-MD3/pull/2700\n\n**Full Changelog**: https://github.com/HapeLee/legado-with-MD3/compare/3.26.33...3.26.34",
   "prerelease": false,
-  "created_at": "2026-07-18T16:40:42Z",
+  "created_at": "2026-12-23T10:11:20Z",
   "assets": [
     {
-      "browser_download_url": "https://github.com/HapeLee/legado-with-MD3/releases/download/3.26.15/legado-3.26.15-arm64-v8a.apk",
+      "browser_download_url": "https://github.com/mingxitang/legado-with-MD3/releases/download/3.26.34/legado-3.26.34-core-arm64-v8a.apk",
       "content_type": "application/vnd.android.package-archive",
-      "created_at": "2026-07-18T17:02:15Z",
+      "created_at": "2026-12-23T10:32:51Z",
       "download_count": 0,
-      "id": 481644350,
-      "name": "legado-3.26.15-arm64-v8a.apk",
+      "id": 927352431,
+      "name": "legado-3.26.34-core-arm64-v8a.apk",
       "state": "uploaded",
-      "url": "https://api.github.com/repos/HapeLee/legado-with-MD3/releases/assets/481644350"
+      "url": "https://api.github.com/repos/mingxitang/legado-with-MD3/releases/assets/927352431"
     },
     {
-      "browser_download_url": "https://github.com/HapeLee/legado-with-MD3/releases/download/3.26.15/legado-3.26.15-armeabi-v7a.apk",
+      "browser_download_url": "https://github.com/mingxitang/legado-with-MD3/releases/download/3.26.34/legado-3.26.34-core-armeabi-v7a.apk",
       "content_type": "application/vnd.android.package-archive",
-      "created_at": "2026-07-18T17:02:15Z",
+      "created_at": "2026-12-23T10:32:51Z",
       "download_count": 0,
-      "id": 481644352,
-      "name": "legado-3.26.15-armeabi-v7a.apk",
+      "id": 927352434,
+      "name": "legado-3.26.34-core-armeabi-v7a.apk",
       "state": "uploaded",
-      "url": "https://api.github.com/repos/HapeLee/legado-with-MD3/releases/assets/481644352"
+      "url": "https://api.github.com/repos/mingxitang/legado-with-MD3/releases/assets/927352434"
     },
     {
-      "browser_download_url": "https://github.com/HapeLee/legado-with-MD3/releases/download/3.26.15/legado-3.26.15.apk",
+      "browser_download_url": "https://github.com/mingxitang/legado-with-MD3/releases/download/3.26.34/legado-3.26.34-core-universal.apk",
       "content_type": "application/vnd.android.package-archive",
-      "created_at": "2026-07-18T17:02:15Z",
+      "created_at": "2026-12-23T10:32:52Z",
       "download_count": 0,
-      "id": 481644353,
-      "name": "legado-3.26.15.apk",
+      "id": 927352441,
+      "name": "legado-3.26.34-core-universal.apk",
       "state": "uploaded",
-      "url": "https://api.github.com/repos/HapeLee/legado-with-MD3/releases/assets/481644353"
+      "url": "https://api.github.com/repos/mingxitang/legado-with-MD3/releases/assets/927352441"
     },
     {
-      "browser_download_url": "https://github.com/HapeLee/legado-with-MD3/releases/download/3.26.15/mapping.txt",
-      "content_type": "text/plain",
-      "created_at": "2026-07-18T17:02:15Z",
+      "browser_download_url": "https://github.com/mingxitang/legado-with-MD3/releases/download/3.26.34/mapping-core.txt",
+      "content_type": "text/plain; charset=utf-8",
+      "created_at": "2026-12-23T10:32:51Z",
       "download_count": 0,
-      "id": 481644351,
-      "name": "mapping.txt",
+      "id": 927352437,
+      "name": "mapping-core.txt",
       "state": "uploaded",
-      "url": "https://api.github.com/repos/HapeLee/legado-with-MD3/releases/assets/481644351"
+      "url": "https://api.github.com/repos/mingxitang/legado-with-MD3/releases/assets/927352437"
     }
   ]
 }
