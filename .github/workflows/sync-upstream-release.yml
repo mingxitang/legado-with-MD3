@@ -92,11 +92,9 @@ jobs:
           upstream_sha=$(git rev-parse FETCH_HEAD^{commit})
           echo "上游 $TAG commit: $upstream_sha"
 
-          mkdir -p "$RUNNER_TEMP/fork-owned/scripts" "$RUNNER_TEMP/fork-owned/.github/workflows"
-          cp -a .fork "$RUNNER_TEMP/fork-owned/"
+          mkdir -p "$RUNNER_TEMP/fork-owned/scripts"
+          cp -a .fork .github/workflows "$RUNNER_TEMP/fork-owned/"
           cp scripts/apply-fork-customizations.py "$RUNNER_TEMP/fork-owned/scripts/"
-          cp .github/workflows/fork-release.yml .github/workflows/sync-upstream-release.yml \
-             "$RUNNER_TEMP/fork-owned/.github/workflows/"
 
           set +e
           git merge --no-ff --no-commit "$upstream_sha"
@@ -120,11 +118,11 @@ jobs:
             done < <(git diff --name-only --diff-filter=U)
           fi
 
-          rm -rf .fork scripts/apply-fork-customizations.py
+          rm -rf .fork .github/workflows scripts/apply-fork-customizations.py
           cp -a "$RUNNER_TEMP/fork-owned/.fork" .fork
+          cp -a "$RUNNER_TEMP/fork-owned/workflows" .github/workflows
           mkdir -p scripts
           cp "$RUNNER_TEMP/fork-owned/scripts/apply-fork-customizations.py" scripts/
-          cp "$RUNNER_TEMP/fork-owned/.github/workflows/"*.yml .github/workflows/
 
           python3 scripts/apply-fork-customizations.py
           git add -A
