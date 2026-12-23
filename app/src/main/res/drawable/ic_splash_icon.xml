@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@drawable/ic_splash_bg_circle" />
+    <!-- Vector foreground is 108dp with content inside 66dp safe zone; slightly inset so it fits splash circle cleanly -->
+    <item
+        android:drawable="@drawable/ic_launcher_fork_fg"
+        android:top="18dp"
+        android:bottom="18dp"
+        android:left="18dp"
+        android:right="18dp" />
+</layer-list>

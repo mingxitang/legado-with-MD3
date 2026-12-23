@@ -20,6 +20,11 @@ on:
         required: false
         type: boolean
         default: false
+      force:
+        description: '强制重新构建并覆盖已存在的同名 Release（用于修复图标/配置后重发同版本）'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -43,6 +48,7 @@ jobs:
           INPUT_TAG: ${{ inputs.upstream_tag }}
           INPUT_SHA: ${{ inputs.upstream_sha }}
           INPUT_PRE: ${{ inputs.prerelease }}
+          INPUT_FORCE: ${{ inputs.force }}
         run: |
           set -euo pipefail
           [[ "$INPUT_TAG" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::非法 tag: $INPUT_TAG"; exit 1; }
@@ -66,7 +72,7 @@ jobs:
             existing=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets)
             is_draft_local=$(jq -r .isDraft <<< "$existing")
             has_arm64=$(jq --arg t "$tag" '["legado-" + $t + "-core-arm64-v8a.apk"] as $req | [.assets[].name] as $have | all($req[]; . as $r | $have | index($r) != null)' <<< "$existing")
-            if [[ "$is_draft_local" == "false" && "$has_arm64" == "true" ]]; then
+            if [[ "$is_draft_local" == "false" && "$has_arm64" == "true" && "$INPUT_FORCE" != "true" ]]; then
               echo "::notice::Release $tag 已存在且包含 arm64-v8a APK，跳过重复构建"
               exit 0
             fi
@@ -314,7 +320,7 @@ jobs:
           set -euo pipefail
           REL_TITLE="Release $TAG"
           [[ "$IS_PRE" == "true" ]] && REL_TITLE="Pre-release $TAG"
-          if [[ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo false)" == "true" ]]; then
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft >/dev/null 2>&1; then
             gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes
           fi
           args=(--repo "$GITHUB_REPOSITORY" --title "$REL_TITLE" --notes "$BODY" --draft --verify-tag --latest=false)
