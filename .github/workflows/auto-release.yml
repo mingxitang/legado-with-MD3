@@ -1,18 +1,6 @@
 name: Auto Build
 
 on:
-  branches:
-      - main
-    paths:
-      - '**'
-      # - '!**/assets/**'
-      # - '!**.md'
-      - '!**/ISSUE_TEMPLATE/**'
-      - '!**/modules/web/**'
-  workflows: [Build Web]
-    branches: [master]
-    types:
-      - completed
   workflow_dispatch:
   workflow_call:
     inputs:
