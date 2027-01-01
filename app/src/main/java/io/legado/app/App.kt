@@ -6,6 +6,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ApplicationInfo
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.os.Build
 import androidx.core.graphics.scale
@@ -39,6 +40,7 @@ import io.legado.app.di.appModule
 import io.legado.app.di.mangaEngineModule
 import io.legado.app.domain.gateway.AppLocaleGateway
 import io.legado.app.domain.gateway.AppShellSettingsGateway
+import io.legado.app.domain.gateway.AppUiConfigurationGateway
 import io.legado.app.domain.gateway.BackupSettingsGateway
 import io.legado.app.domain.gateway.OtherSettingsGateway
 import io.legado.app.domain.gateway.ReadSettingsGateway
@@ -73,6 +75,7 @@ import io.legado.app.utils.LogUtils
 import io.legado.app.utils.getPrefBoolean
 import io.legado.app.utils.getPrefString
 import io.legado.app.utils.isDebuggable
+import io.legado.app.utils.isNightMode
 import kotlinx.coroutines.Dispatchers.Main
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -98,6 +101,12 @@ class App : Application(), SingletonImageLoader.Factory {
 
     override fun newImageLoader(context: Context): ImageLoader {
         return get()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        // 后台朗读可让进程在没有活跃阅读窗口时继续存活。
+        get<AppUiConfigurationGateway>().synchronizeSystemDarkTheme(newConfig.isNightMode)
     }
 
     override fun onCreate() {
@@ -134,6 +143,7 @@ class App : Application(), SingletonImageLoader.Factory {
             configStore = get(),
             readSettingsGateway = get(),
         )
+        ReadBookConfig.preloadStyleConfig()
         if (legacyLanguage != null) {
             get<AppLocaleGateway>().migrateLegacyLanguage(legacyLanguage)
         }
@@ -171,7 +181,6 @@ class App : Application(), SingletonImageLoader.Factory {
             }
         }
         super.onCreate()
-        FirebaseManager.init(this)
         CrashHandler(this)
         if (isDebuggable) {
             ThreadUtils.setThreadAssertsDisabledForTesting(true)
@@ -208,12 +217,10 @@ class App : Application(), SingletonImageLoader.Factory {
                     withContext(Main) { ThemeConfigStore.initNightMode() }
                 }
         }
+        // 日志先初始化，设备信息与其他维护任务等首帧再采集。
         Coroutine.async {
             LogUtils.init(this@App)
             LogUtils.d("App", "onCreate")
-            LogUtils.logDeviceInfo()
-            //预下载Cronet so
-            Cronet.preDownload()
             createNotificationChannels()
             LiveEventBus.config()
                 .lifecycleObserverAlwaysActive(true)
@@ -226,6 +233,14 @@ class App : Application(), SingletonImageLoader.Factory {
             launch { installGmsTlsProvider(appCtx) }
             //初始化封面
             BookCover.toString()
+            awaitMainFirstFrameForStartup()
+            LogUtils.logDeviceInfo()
+        }
+        Coroutine.async {
+            awaitMainFirstFrameForStartup()
+            FirebaseManager.init(this@App)
+            //预下载Cronet so
+            Cronet.preDownload()
             //清除过期数据
             appDb.cacheDao.clearDeadline(System.currentTimeMillis())
             if (getPrefBoolean(PreferKey.autoClearExpired, true)) {
@@ -384,6 +399,20 @@ class App : Application(), SingletonImageLoader.Factory {
             if (BuildConfig.DEBUG) {
                 System.setProperty("kotlinx.coroutines.debug", "on")
             }
+        }
+
+        private val mainFirstFrame = kotlinx.coroutines.CompletableDeferred<Unit>()
+
+        /** 主界面首帧开始绘制时通知，释放延后的启动维护任务。 */
+        fun notifyMainFirstFrame() {
+            mainFirstFrame.complete(Unit)
+        }
+
+        /** 供 MainActivity 等首帧后再做自己的启动后置任务（WebDAV 同步、自动刷新目录）。 */
+        suspend fun awaitMainFirstFrameForStartup() {
+            kotlinx.coroutines.withTimeoutOrNull(3000) { mainFirstFrame.await() }
+            // 首帧绘制遍历进行中，稍让出 120ms 再启动后置维护，避免抢渲染线程。
+            kotlinx.coroutines.delay(120)
         }
     }
 

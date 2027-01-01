@@ -18,6 +18,8 @@ import io.legado.app.domain.model.OrphanRecoveryException
 import io.legado.app.domain.model.ReadingProgress
 import io.legado.app.domain.model.RecoveryProblem
 import io.legado.app.domain.usecase.ChangeBookSourceUseCase
+import io.legado.app.ui.book.changesource.ChangeSourceSearchSessionManager
+import io.legado.app.ui.book.changesource.changeSourceBookSessionKey
 import io.legado.app.domain.usecase.GetReadingProgressUseCase
 import io.legado.app.domain.usecase.UploadReadingProgressUseCase
 import io.legado.app.exception.NoStackTraceException
@@ -73,6 +75,7 @@ class ReadBookLoadDelegate(
     private val changeSourceSettingsGateway: ChangeSourceSettingsGateway,
     private val downloadCacheSettingsGateway: DownloadCacheSettingsGateway,
     private val changeBookSourceUseCase: ChangeBookSourceUseCase,
+    private val changeSourceSessions: ChangeSourceSearchSessionManager,
     private val getReadingProgressUseCase: GetReadingProgressUseCase,
     private val uploadReadingProgressUseCase: UploadReadingProgressUseCase,
 ) {
@@ -336,6 +339,7 @@ class ReadBookLoadDelegate(
                         }
                         bookRepository.deleteChaptersByBook(oldBook.bookUrl)
                         bookRepository.insertChapters(*cList.toTypedArray())
+                        BookHelp.pruneChapterSources(book, cList)
                         ReadBook.onChapterListUpdated(book, oldBook.bookUrl)
                         return true
                     }.onFailure {
@@ -376,10 +380,11 @@ class ReadBookLoadDelegate(
     }
 
     suspend fun uploadBookProgress(book: Book) {
-        uploadReadingProgressUseCase.execute(book.toReadingProgress())?.let { uploadTime ->
-            book.syncTime = uploadTime
-            bookRepository.update(book)
-        }
+        val bookUrl = book.bookUrl
+        val progress = book.toReadingProgress()
+        val uploadTime = uploadReadingProgressUseCase.execute(progress) ?: return
+        coroutineContext.ensureActive()
+        ReadBook.onProgressUploaded(bookUrl, uploadTime)
     }
 
     private fun Book.toReadingProgress() = ReadingProgress(
@@ -414,15 +419,12 @@ class ReadBookLoadDelegate(
     }
 
     fun changeTo(book: Book) {
+        val current = ReadBook.book ?: return
+        val key = changeSourceBookSessionKey(current)
         changeSourceCoroutine?.cancel()
         changeSourceCoroutine = Coroutine.async(scope, Dispatchers.IO) {
             ReadBook.upMsg(context.getString(R.string.loading))
-            val source = bookSourceRepository.getBookSource(book.origin)
-                ?: throw NoStackTraceException("书源不存在")
-            if (book.tocUrl.isEmpty()) {
-                WebBook.getBookInfoAwait(source, book)
-            }
-            val toc = WebBook.getChapterListAwait(source, book).getOrThrow()
+            val (toc, _) = changeSourceSessions.getToc(key, book)
             applyChangeSource(book, toc)
         }.onSuccess {
             postEvent(EventBus.SOURCE_CHANGED, book.bookUrl)
